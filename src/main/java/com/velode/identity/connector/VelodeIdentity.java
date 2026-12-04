@@ -5,11 +5,15 @@ import com.velode.identity.connector.IdentityClient.Response;
 import com.velode.identity.connector.VerifiedSessions.Remembered;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -19,6 +23,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.function.LongSupplier;
+import java.util.regex.Pattern;
 
 /**
  * What a connected application asks Identity: where to send a user to sign in and who a session belongs to.
@@ -31,6 +36,13 @@ public class VelodeIdentity {
     public static final String SESSION_COOKIE = "velode_identity_session_token";
 
     static final String CALLBACK_PATH = "/velode-identity/callback";
+    /** Where a provider sends the browser back after a sign-in started on this application's own page. */
+    static final String OAUTH_CALLBACK_PATH = "/velode-identity/oauth/callback";
+
+    /** A provider's registration id as Identity names it, such as {@code google}. */
+    static final Pattern PROVIDER = Pattern.compile("[a-z0-9-]{1,32}");
+    /** Identity's flow secrets are unpadded base64url; anything else is not one it issued. */
+    private static final Pattern FLOW_SECRET = Pattern.compile("[A-Za-z0-9_-]{1,256}");
 
     private final VelodeIdentityProperties properties;
     private final ConnectionManager connections;
@@ -292,7 +304,88 @@ public class VelodeIdentity {
     /** What this application's own sign-in page must render before {@link #startLogin}; empty until connected. */
     public Optional<LoginOptions> loginOptions() {
         return send("/login-flow/options", Map.of()).filter(response -> response.status() == 200)
-            .map(response -> new LoginOptions(response.text("turnstileSiteKey"), response.text("turnstileAction")));
+            .map(response -> new LoginOptions(response.text("turnstileSiteKey"), response.text("turnstileAction"),
+                // An older Identity names no providers; a name that is not a registration id is not one it uses.
+                response.texts("providers").stream().filter(name -> PROVIDER.matcher(name).matches()).toList()));
+    }
+
+    /**
+     * Starts signing in with one of {@link LoginOptions#providers()}, such as Google, on this application's own
+     * page. Send the browser to the authorization address, and keep the flow server-side, such as in an HttpOnly
+     * cookie: the provider returns the browser to {@code {app-url}/velode-identity/oauth/callback}, where
+     * {@link #completeOAuthLogin} finishes it. Fails with Identity's error code, such as
+     * {@code PROVIDER_UNAVAILABLE}, {@code TURNSTILE_REJECTED}, {@code LOCKED} or {@code RATE_LIMITED}; with
+     * {@code VALIDATION_ERROR}, without asking Identity, for a name that is not a registration id; and with
+     * {@code LOGIN_FAILED} when Identity gives no usable answer, as one without provider sign-in on an application's
+     * own page does, or names an authorization address that is not HTTPS.
+     *
+     * @param provider the provider's registration id, as {@link LoginOptions#providers()} names it
+     * @param clientAddress IP address of the browser this request serves
+     * @param turnstileToken token solved on this page when {@link #loginOptions()} names a site key, otherwise null
+     */
+    public OAuthStart startOAuthLogin(String provider, String clientAddress, String turnstileToken) {
+        if (provider == null || !PROVIDER.matcher(provider).matches()) {
+            return OAuthStart.failed("VALIDATION_ERROR");
+        }
+        Optional<Response> sent = send("/login-flow/oauth-start", fields(
+            "provider", provider, "redirectUri", properties.appUrl() + OAUTH_CALLBACK_PATH,
+            "clientAddress", clientAddress, "turnstileToken", turnstileToken));
+        if (sent.isEmpty()) {
+            return OAuthStart.failed(LoginStep.NOT_CONNECTED);
+        }
+        Response response = sent.get();
+        if (response.status() != 200) {
+            return OAuthStart.failed(response.text("error") == null ? LoginStep.LOGIN_FAILED : response.text("error"));
+        }
+        String authorizationUrl = response.text("authorizationUrl");
+        String secret = response.text("flowSecret");
+        if (!"OAUTH_REDIRECT".equals(response.text("next")) || !https(authorizationUrl)
+            || response.text("flowId") == null || secret == null || !FLOW_SECRET.matcher(secret).matches()) {
+            return OAuthStart.failed(LoginStep.LOGIN_FAILED);
+        }
+        return continued(response, null)
+            .map(flow -> new OAuthStart(flow, authorizationUrl, null))
+            .orElseGet(() -> OAuthStart.failed(LoginStep.LOGIN_FAILED));
+    }
+
+    /**
+     * Finishes a provider sign-in with what the provider appended to the callback address; Identity trades the code
+     * with the provider itself. Answers {@code TOTP} when the account has an authenticator, continued with
+     * {@link #submitAuthenticatorCode} and the same flow, {@code HOSTED_LOGIN} when it finishes on Identity's own
+     * page, otherwise {@code DONE}. A flow is used once, whatever Identity answers. Fails with Identity's error code,
+     * such as {@code NO_FLOW}, {@code OAUTH_CANCELLED}, {@code OAUTH_FAILED}, {@code UNKNOWN_EMAIL},
+     * {@code UNVERIFIED_EMAIL}, {@code AMBIGUOUS_EMAIL}, {@code ACCESS_DENIED}, {@code LOCKED} or
+     * {@code RATE_LIMITED}.
+     *
+     * @param flow the flow {@link #startOAuthLogin} started
+     * @param state the callback's {@code state} parameter
+     * @param code the callback's {@code code} parameter, absent when the user cancelled
+     * @param error the callback's {@code error} parameter, present when the user cancelled or the provider refused
+     * @param issuer the callback's {@code iss} parameter, when the provider sends one
+     * @param clientAddress IP address of the browser this request serves
+     */
+    public LoginStep completeOAuthLogin(
+        LoginFlow flow, String state, String code, String error, String issuer, String clientAddress
+    ) {
+        if (flow == null) {
+            return LoginStep.failed("NO_FLOW");
+        }
+        return loginStep("/login-flow/oauth-callback", flow, fields(
+            "state", state, "code", code, "error", error, "iss", issuer, "clientAddress", clientAddress));
+    }
+
+    /** The provider's page receives the user's sign-in, so it is only followed over HTTPS. */
+    private static boolean https(String address) {
+        if (address == null) {
+            return false;
+        }
+        try {
+            URI uri = new URI(address);
+            return uri.getScheme() != null && "https".equals(uri.getScheme().toLowerCase(Locale.ROOT))
+                && uri.getHost() != null && uri.getRawUserInfo() == null;
+        } catch (URISyntaxException exception) {
+            return false;
+        }
     }
 
     /**
@@ -447,16 +540,54 @@ public class VelodeIdentity {
     }
 
     /**
-     * What this application's own sign-in page renders before starting email sign-in.
+     * What this application's own sign-in page renders before starting a sign-in.
      *
      * @param turnstileSiteKey Cloudflare Turnstile site key the start requires, or null when it requires none
      * @param turnstileAction action the Turnstile widget must declare, or null
+     * @param providers registration ids of the providers, such as {@code google}, the page may offer through
+     *     {@link VelodeIdentity#startOAuthLogin}; empty when there are none or Identity does not offer them
      */
-    public record LoginOptions(String turnstileSiteKey, String turnstileAction) {
+    public record LoginOptions(String turnstileSiteKey, String turnstileAction, List<String> providers) {
+
+        public LoginOptions {
+            providers = providers == null ? List.of() : List.copyOf(providers);
+        }
+
+        /** Options without providers, as an Identity before provider sign-in on an application's own page gives. */
+        public LoginOptions(String turnstileSiteKey, String turnstileAction) {
+            this(turnstileSiteKey, turnstileAction, List.of());
+        }
     }
 
     /**
-     * One email sign-in in progress. Keep it server-side, such as in an HttpOnly cookie; it continues the sign-in.
+     * A provider sign-in Identity started: send the browser to the authorization address and keep the flow
+     * server-side, such as in an HttpOnly cookie, for {@link VelodeIdentity#completeOAuthLogin}.
+     *
+     * @param flow the flow the provider's callback finishes, unless the start failed
+     * @param authorizationUrl the provider's HTTPS sign-in page, carrying this sign-in's state, unless the start failed
+     * @param error why the start failed, such as {@code PROVIDER_UNAVAILABLE}, {@code LOCKED} or
+     *     {@link LoginStep#LOGIN_FAILED}
+     */
+    public record OAuthStart(LoginFlow flow, String authorizationUrl, String error) {
+
+        static OAuthStart failed(String error) {
+            return new OAuthStart(null, null, error);
+        }
+
+        public boolean failed() {
+            return error != null;
+        }
+
+        /** The address carries the sign-in's state, which only the browser that started it should hold. */
+        @Override
+        public String toString() {
+            return "OAuthStart[flow=" + flow + ", error=" + error + "]";
+        }
+    }
+
+    /**
+     * One sign-in on this application's own page in progress. Keep it server-side, such as in an HttpOnly cookie;
+     * it continues the sign-in.
      */
     public record LoginFlow(UUID id, String secret) {
 

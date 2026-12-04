@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.0
+
+### Upgrade Notes
+
+- Provider sign-in on the application's own page needs an Identity with the headless OAuth steps of the `login-flow`
+  protocol; against an older one `oauth-start` answers `503` `{"error":"IDENTITY_UNAVAILABLE"}` and `providers` is
+  empty. Nothing changes for an application that does not use it.
+- `GET /velode-identity/flow/options` now always includes `providers`, an empty array when there are none.
+
+### Added
+
+- The application's own sign-in page can offer the organization's providers, such as "Continue with Google", without
+  the browser visiting Identity: `POST /velode-identity/flow/oauth-start` answers the provider's address, and the
+  provider returns the browser to `GET /velode-identity/oauth/callback`, which hands the result to Identity and
+  redirects to where the sign-in started, or to the sign-in page for the authenticator code (continued with
+  `flow/totp`) or with an error code. Add `{app-url}/velode-identity/oauth/callback` as an authorized redirect URI of
+  the provider's OAuth client. With Spring Security, permit `GET /velode-identity/oauth/callback`.
+- `velode.identity.login-page`, the path of the application's own sign-in page (default `/login`).
+- `VelodeIdentity.startOAuthLogin`, `VelodeIdentity.completeOAuthLogin` and `LoginOptions.providers()`.
+
 ## 0.8.0
 
 ### Upgrade Notes

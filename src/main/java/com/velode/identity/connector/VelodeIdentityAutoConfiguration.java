@@ -84,7 +84,7 @@ public class VelodeIdentityAutoConfiguration {
 
         @Bean
         VelodeIdentityFilter velodeIdentityFilter(VelodeIdentity identity, VelodeIdentityProperties properties) {
-            return new VelodeIdentityFilter(identity, properties.appOrigin(), new SecureRandom());
+            return new VelodeIdentityFilter(identity, properties.appOrigin(), properties.loginPage(), new SecureRandom());
         }
     }
 }

@@ -22,11 +22,13 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * @param verificationCacheSize sessions remembered at once at most; beyond it, the rest are asked about every time
  * @param invitation one-use invitation an administrator created in the Identity panel for this application's
  *     address; only needed to ask for a new connection
+ * @param loginPage path of this application's own sign-in page, where a provider sign-in that needs another step or
+ *     failed returns the browser; defaults to {@code /login}
  */
 @ConfigurationProperties(prefix = "velode.identity")
 public record VelodeIdentityProperties(
     String url, String appUrl, String name, Duration keyRotation, Duration verificationCache, Integer verificationCacheSize,
-    String invitation
+    String invitation, String loginPage
 ) {
 
     private static final String ORGANIZATION_SEGMENT = "/o/";
@@ -38,6 +40,9 @@ public record VelodeIdentityProperties(
     /** A user who lost access keeps it for this long at most, so it is kept short. */
     private static final Duration LONGEST_VERIFICATION_CACHE = Duration.ofMinutes(1);
     private static final Set<String> LOOPBACK_HOSTS = Set.of("localhost", "127.0.0.1", "[::1]");
+    private static final String DEFAULT_LOGIN_PAGE = "/login";
+    /** A path of this application only: the connector adds its own query to it and sends browsers there. */
+    private static final Pattern LOGIN_PAGE = Pattern.compile("/(?!/)[A-Za-z0-9._~!$&'()*+,;=:@%/-]*");
 
     public VelodeIdentityProperties {
         url = withoutTrailingSlash(url);
@@ -66,12 +71,17 @@ public record VelodeIdentityProperties(
             throw new IllegalStateException("velode.identity.invitation must be the invitation copied from the Identity"
                 + " panel: 43 letters, digits, hyphens or underscores");
         }
+        loginPage = loginPage == null || loginPage.isBlank() ? DEFAULT_LOGIN_PAGE : loginPage.trim();
+        if (!LOGIN_PAGE.matcher(loginPage).matches()) {
+            throw new IllegalStateException("velode.identity.login-page must be a path of this application, such as"
+                + " /login, without a query or fragment");
+        }
     }
 
     /** The invitation is a secret until it is used or expires, so it stays out of anything that prints the settings. */
     @Override
     public String toString() {
-        return "VelodeIdentityProperties[url=" + url + ", appUrl=" + appUrl + "]";
+        return "VelodeIdentityProperties[url=" + url + ", appUrl=" + appUrl + ", loginPage=" + loginPage + "]";
     }
 
     /** This application's origin as browsers name it in the {@code Origin} header. */
