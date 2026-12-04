@@ -1,6 +1,6 @@
 # Connect An Application
 
-This guide connects a Java 21, Spring Boot 3.5 or 4.x servlet application to Velode Identity.
+This guide connects a Java 21, Spring Boot 4.x servlet application to Velode Identity.
 The application needs a public HTTPS origin and must reach Identity over HTTPS.
 
 ## 1. Prepare The Organization
@@ -21,7 +21,7 @@ The connector is published to Maven Central. Add it under `<dependencies>` in th
 <dependency>
     <groupId>com.velode</groupId>
     <artifactId>identity-spring-boot-starter</artifactId>
-    <version>0.8.0</version>
+    <version>0.9.0</version>
 </dependency>
 ```
 

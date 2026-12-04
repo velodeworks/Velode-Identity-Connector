@@ -6,6 +6,7 @@ import com.velode.identity.connector.ConnectionManager.Connection;
 import com.velode.identity.connector.VelodeIdentity.LoginFlow;
 import com.velode.identity.connector.VelodeIdentity.LoginOptions;
 import com.velode.identity.connector.VelodeIdentity.LoginStep;
+import com.velode.identity.connector.VelodeIdentity.OAuthStart;
 import jakarta.servlet.http.Cookie;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -61,6 +62,7 @@ class VelodeIdentityTest {
     private static final UUID SETUP_ID = UUID.fromString("0b6f1e2d-3c4a-4b5c-8d9e-0f1a2b3c4d5e");
     private static final String MANUAL_KEY = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
     private static final String SECOND_INVITATION = "J".repeat(43);
+    private static final String OAUTH_STATE = "S".repeat(43);
 
     private final Set<String> invitations = new HashSet<>(Set.of(INVITATION));
     private final Set<String> pendingKeys = new HashSet<>();
@@ -72,6 +74,8 @@ class VelodeIdentityTest {
     private volatile String approvedKey;
     private volatile boolean sessionEnded;
     private volatile boolean identityBusy;
+    /** Whether Identity has the login-flow steps of a provider sign-in, as one before them does not. */
+    private volatile boolean providerSignIn;
     private volatile CountDownLatch verificationArrived;
     private volatile CountDownLatch holdVerification;
     private HttpServer identity;
@@ -491,7 +495,7 @@ class VelodeIdentityTest {
 
         MockHttpServletResponse options = flow(filter, "GET", "options", null, null);
         assertThat(options.getContentAsString())
-            .isEqualTo("{\"turnstileSiteKey\":\"site-key\",\"turnstileAction\":\"identity_start\"}");
+            .isEqualTo("{\"turnstileSiteKey\":\"site-key\",\"turnstileAction\":\"identity_start\",\"providers\":[]}");
         MockHttpServletResponse started = flow(filter, "POST", "start", "{\"email\":\"user@velode.io\"}", null);
         assertThat(started.getStatus()).isEqualTo(200);
         assertThat(started.getContentAsString()).isEqualTo("{\"next\":\"EMAIL_CODE\"}");
@@ -603,6 +607,117 @@ class VelodeIdentityTest {
         assertThat(velodeIdentity.verify("valid-token")).isPresent();
     }
 
+    /**
+     * Identity starts a provider sign-in for the application's own callback, trades what the provider returns and
+     * answers like the other steps; a session it issues is confirmed like theirs before the application gets it.
+     */
+    @Test
+    void should_SignInWithAProviderOnTheApplicationsOwnPage_when_IdentityDecidesEveryStep() {
+        providerSignIn = true;
+        assertThat(velodeIdentity.startOAuthLogin("google", BROWSER, null).error()).isEqualTo(LoginStep.NOT_CONNECTED);
+        connect();
+
+        assertThat(velodeIdentity.loginOptions()).hasValueSatisfying(options ->
+            assertThat(options.providers()).containsExactly("google"));
+        OAuthStart started = velodeIdentity.startOAuthLogin("google", BROWSER, "solved-token");
+        assertThat(started.failed()).isFalse();
+        assertThat(started.flow()).isEqualTo(new LoginFlow(UUID.fromString(FLOW_ID), FLOW_SECRET));
+        assertThat(started.authorizationUrl()).isEqualTo("https://accounts.google.com/o/oauth2/v2/auth?state=" + OAUTH_STATE);
+        assertThat(started.toString()).doesNotContain(FLOW_SECRET, OAUTH_STATE);
+        assertThat(requests.getLast()).contains("\"appSlug\":\"lista\"", "\"provider\":\"google\"",
+            "\"redirectUri\":\"https://lista.velode.io/velode-identity/oauth/callback\"",
+            "\"clientAddress\":\"" + BROWSER + "\"", "\"turnstileToken\":\"solved-token\"");
+
+        LoginStep done = velodeIdentity.completeOAuthLogin(
+            started.flow(), OAUTH_STATE, "done-code", null, "https://accounts.google.com", BROWSER);
+        assertThat(done.next()).isEqualTo(LoginStep.Next.DONE);
+        assertThat(done.session().token()).isEqualTo("valid-token");
+        assertThat(requests.get(requests.size() - 2)).contains("\"state\":\"" + OAUTH_STATE + "\"",
+            "\"code\":\"done-code\"", "\"iss\":\"https://accounts.google.com\"", "\"clientAddress\":\"" + BROWSER + "\"")
+            .doesNotContain("\"error\"");
+        assertThat(requests.getLast()).contains("\"token\":\"valid-token\"");
+
+        LoginStep totp = velodeIdentity.completeOAuthLogin(started.flow(), OAUTH_STATE, "totp-code", null, null, BROWSER);
+        assertThat(totp.next()).isEqualTo(LoginStep.Next.TOTP);
+        assertThat(totp.flow()).isEqualTo(started.flow());
+        assertThat(velodeIdentity.submitAuthenticatorCode(totp.flow(), "123456", BROWSER).next())
+            .isEqualTo(LoginStep.Next.DONE);
+
+        assertThat(velodeIdentity.completeOAuthLogin(started.flow(), OAUTH_STATE, null, "access_denied", null, BROWSER)
+            .error()).isEqualTo("OAUTH_CANCELLED");
+        assertThat(velodeIdentity.completeOAuthLogin(started.flow(), "another-state", "done-code", null, null, BROWSER)
+            .error()).isEqualTo("NO_FLOW");
+        assertThat(velodeIdentity.completeOAuthLogin(null, OAUTH_STATE, "done-code", null, null, BROWSER).error())
+            .isEqualTo("NO_FLOW");
+    }
+
+    /** The provider's page receives the user's sign-in, so the connector sends no browser there over plain HTTP. */
+    @Test
+    void should_RefuseProviderSignIn_when_IdentityNamesNoUsableHttpsAddressOrProvider() {
+        providerSignIn = true;
+        connect();
+
+        assertThat(velodeIdentity.startOAuthLogin("plain", BROWSER, null).error()).isEqualTo(LoginStep.LOGIN_FAILED);
+        assertThat(velodeIdentity.startOAuthLogin("github", BROWSER, null).error()).isEqualTo("PROVIDER_UNAVAILABLE");
+        requests.clear();
+        for (String provider : new String[] {null, "", "Google", "google\"", "a".repeat(33), "google/../x"}) {
+            assertThat(velodeIdentity.startOAuthLogin(provider, BROWSER, null).error()).as(provider)
+                .isEqualTo("VALIDATION_ERROR");
+        }
+        assertThat(requests).isEmpty();
+    }
+
+    /** The page goes through the connector alone: start, the provider's return and the session cookie. */
+    @Test
+    void should_SignInThroughTheConnectorsAddresses_when_ProviderReturnsTheBrowser() throws Exception {
+        providerSignIn = true;
+        connect();
+        VelodeIdentityFilter filter = filter();
+
+        assertThat(flow(filter, "GET", "options", null, null).getContentAsString())
+            .isEqualTo("{\"turnstileSiteKey\":\"site-key\",\"turnstileAction\":\"identity_start\",\"providers\":[\"google\"]}");
+        MockHttpServletResponse started = flow(filter, "POST", "oauth-start",
+            "{\"provider\":\"google\",\"returnTo\":\"/calendar\"}", null);
+        assertThat(started.getStatus()).isEqualTo(200);
+        assertThat(started.getContentAsString()).isEqualTo("{\"next\":\"REDIRECT\",\"url\":"
+            + "\"https://accounts.google.com/o/oauth2/v2/auth?state=" + OAUTH_STATE + "\"}");
+
+        MockHttpServletRequest callback = new MockHttpServletRequest("GET", VelodeIdentity.OAUTH_CALLBACK_PATH);
+        callback.setCookies(started.getCookie("velode_identity_flow"));
+        callback.addHeader("Sec-Fetch-Site", "cross-site");
+        callback.setParameter("state", OAUTH_STATE);
+        callback.setParameter("code", "done-code");
+        MockHttpServletResponse signedIn = send(filter, callback);
+
+        assertThat(signedIn.getStatus()).isEqualTo(303);
+        assertThat(signedIn.getHeader("Location")).isEqualTo("/calendar");
+        assertThat(signedIn.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
+        assertThat(signedIn.getCookie("velode_identity_flow").getMaxAge()).isZero();
+
+        MockHttpServletResponse plain = flow(filter, "POST", "oauth-start", "{\"provider\":\"plain\"}", null);
+        assertThat(plain.getStatus()).isEqualTo(503);
+        assertThat(plain.getContentAsString()).isEqualTo("{\"error\":\"IDENTITY_UNAVAILABLE\"}");
+        assertThat(plain.getCookie("velode_identity_flow")).isNull();
+        MockHttpServletResponse unknown = flow(filter, "POST", "oauth-start", "{\"provider\":\"github\"}", null);
+        assertThat(unknown.getStatus()).isEqualTo(400);
+        assertThat(unknown.getContentAsString()).isEqualTo("{\"error\":\"PROVIDER_UNAVAILABLE\"}");
+    }
+
+    /** An application updated before Identity keeps working, and its provider buttons answer like Identity is away. */
+    @Test
+    void should_AnswerUnavailable_when_IdentityHasNoProviderSignInSteps() throws Exception {
+        connect();
+        VelodeIdentityFilter filter = filter();
+
+        assertThat(velodeIdentity.loginOptions()).hasValueSatisfying(options ->
+            assertThat(options.providers()).isEmpty());
+        assertThat(velodeIdentity.startOAuthLogin("google", BROWSER, null).error()).isEqualTo("Not Found");
+        MockHttpServletResponse refused = flow(filter, "POST", "oauth-start", "{\"provider\":\"google\"}", null);
+        assertThat(refused.getStatus()).isEqualTo(503);
+        assertThat(refused.getContentAsString()).isEqualTo("{\"error\":\"IDENTITY_UNAVAILABLE\"}");
+        assertThat(refused.getCookie("velode_identity_flow")).isNull();
+    }
+
     private MockHttpServletResponse flow(
         VelodeIdentityFilter filter, String method, String step, String body, Cookie cookie
     ) throws Exception {
@@ -631,7 +746,7 @@ class VelodeIdentityTest {
     }
 
     private VelodeIdentityFilter filter() {
-        return new VelodeIdentityFilter(velodeIdentity, properties().appOrigin(), new SecureRandom());
+        return new VelodeIdentityFilter(velodeIdentity, properties().appOrigin(), "/login", new SecureRandom());
     }
 
     private Optional<VelodeIdentity.IdentityUser> manager(
@@ -879,7 +994,7 @@ class VelodeIdentityTest {
     }
 
     private VelodeIdentityProperties properties(Duration kept, int size) {
-        return new VelodeIdentityProperties(properties().url(), properties().appUrl(), null, null, kept, size, INVITATION);
+        return new VelodeIdentityProperties(properties().url(), properties().appUrl(), null, null, kept, size, INVITATION, null);
     }
 
     private synchronized long verifications() {
@@ -931,7 +1046,7 @@ class VelodeIdentityTest {
     private VelodeIdentityProperties properties(String invitation) {
         return new VelodeIdentityProperties(
             "http://localhost:" + identity.getAddress().getPort() + "/o/" + ORGANIZATION + "/", "https://lista.velode.io/", null, null, Duration.ZERO, null,
-            invitation);
+            invitation, null);
     }
 
     /** Identity says where the organization is reached; its sign-in page is not where the connector would guess. */
@@ -1033,9 +1148,28 @@ class VelodeIdentityTest {
     private void loginFlow(HttpExchange exchange, String step, String body) throws IOException {
         boolean ownFlow = body.contains("\"flowId\":\"" + FLOW_ID + "\",\"flowSecret\":\"" + FLOW_SECRET + "\"");
         String issued = body.contains("\"code\":\"33333333\"") ? "forged-token" : "valid-token";
+        if (!providerSignIn && step.startsWith("oauth-")) {
+            respond(exchange, 404, "{\"status\":404,\"error\":\"Not Found\",\"path\":\"/login-flow/" + step + "\"}");
+            return;
+        }
         switch (step) {
             case "options" -> respond(exchange, 200,
-                "{\"success\":true,\"data\":{\"turnstileSiteKey\":\"site-key\",\"turnstileAction\":\"identity_start\"}}");
+                "{\"success\":true,\"data\":{\"turnstileSiteKey\":\"site-key\",\"turnstileAction\":\"identity_start\""
+                    + (providerSignIn ? ",\"providers\":[\"google\",\"Not A Provider\",7]" : "") + "}}");
+            case "oauth-start" -> oauthStart(exchange, body);
+            case "oauth-callback" -> {
+                if (!ownFlow || !body.contains("\"state\":\"" + OAUTH_STATE + "\"")) {
+                    respond(exchange, 400, "{\"status\":400,\"error\":\"NO_FLOW\",\"message\":\"No sign-in to continue\"}");
+                } else if (body.contains("\"error\":")) {
+                    respond(exchange, 400, "{\"status\":400,\"error\":\"OAUTH_CANCELLED\",\"message\":\"Cancelled\"}");
+                } else if (body.contains("\"code\":\"totp-code\"")) {
+                    respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"TOTP\"}}");
+                } else if (body.contains("\"code\":\"done-code\"")) {
+                    respondDone(exchange, "valid-token");
+                } else {
+                    respond(exchange, 400, "{\"status\":400,\"error\":\"OAUTH_FAILED\",\"message\":\"Not completed\"}");
+                }
+            }
             case "start" -> respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"EMAIL_CODE\",\"flowId\":\""
                 + (body.contains("broken@") ? "not-a-uuid" : FLOW_ID) + "\",\"flowSecret\":\"" + FLOW_SECRET + "\"}}");
             case "email-code" -> {
@@ -1060,6 +1194,23 @@ class VelodeIdentityTest {
                 }
             }
             default -> respond(exchange, 404, "");
+        }
+    }
+
+    /**
+     * Identity starts a sign-in with Google only for the application's own callback, refuses a provider the
+     * organization has not set up, and names a plain HTTP address for {@code plain}, as something broken would.
+     */
+    private void oauthStart(HttpExchange exchange, String body) throws IOException {
+        if (!body.contains("\"redirectUri\":\"https://lista.velode.io/velode-identity/oauth/callback\"")) {
+            respond(exchange, 400, "{\"status\":400,\"error\":\"INVALID_REDIRECT_URI\",\"message\":\"Not allowed\"}");
+        } else if (body.contains("\"provider\":\"google\"") || body.contains("\"provider\":\"plain\"")) {
+            String scheme = body.contains("\"provider\":\"plain\"") ? "http" : "https";
+            respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"OAUTH_REDIRECT\",\"flowId\":\"" + FLOW_ID
+                + "\",\"flowSecret\":\"" + FLOW_SECRET + "\",\"authorizationUrl\":\"" + scheme
+                + "://accounts.google.com/o/oauth2/v2/auth?state=" + OAUTH_STATE + "\"}}");
+        } else {
+            respond(exchange, 400, "{\"status\":400,\"error\":\"PROVIDER_UNAVAILABLE\",\"message\":\"Not available\"}");
         }
     }
 

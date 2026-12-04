@@ -6,6 +6,7 @@ import com.velode.identity.connector.VelodeIdentity.IdentitySession;
 import com.velode.identity.connector.VelodeIdentity.LoginFlow;
 import com.velode.identity.connector.VelodeIdentity.LoginOptions;
 import com.velode.identity.connector.VelodeIdentity.LoginStep;
+import com.velode.identity.connector.VelodeIdentity.OAuthStart;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.Cookie;
@@ -13,6 +14,7 @@ import jakarta.servlet.http.HttpFilter;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -25,12 +27,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import org.springframework.boot.json.BasicJsonParser;
 import org.springframework.boot.json.JsonParseException;
 
 /**
  * Serves the application's sign-in, callback and sign-out addresses so it only has to link to the first and post a
- * form to the last, and the JSON steps of its own sign-in page.
+ * form to the last, the JSON steps of its own sign-in page and the address a provider returns that page's sign-in to.
  */
 class VelodeIdentityFilter extends HttpFilter {
 
@@ -45,9 +48,21 @@ class VelodeIdentityFilter extends HttpFilter {
     private static final Duration STATE_TTL = Duration.ofMinutes(10);
     private static final String HOME = "/";
     private static final String FLOW_PATH = "/velode-identity/flow/";
-    private static final Set<String> FLOW_STEPS = Set.of("options", "start", "resend", "code", "totp");
+    private static final String OAUTH_START_STEP = "oauth-start";
+    private static final Set<String> FLOW_STEPS = Set.of("options", "start", "resend", "code", "totp", OAUTH_START_STEP);
     private static final String FLOW_COOKIE = "velode_identity_flow";
     private static final Duration FLOW_TTL = Duration.ofMinutes(20);
+    private static final String IDENTITY_UNAVAILABLE = "IDENTITY_UNAVAILABLE";
+    /**
+     * What a provider sign-in's start may answer the page besides {@code IDENTITY_UNAVAILABLE}, which stands for
+     * every other answer, such as an Identity that does not know the step.
+     */
+    private static final Set<String> OAUTH_START_ERRORS = Set.of("VALIDATION_ERROR", "PROVIDER_UNAVAILABLE",
+        "INVALID_REDIRECT_URI", "TURNSTILE_REJECTED", "LOCKED", "RATE_LIMITED", LoginStep.NOT_CONNECTED);
+    /** The only form in which anything Identity says reaches the sign-in page's address. */
+    private static final Pattern ERROR_CODE = Pattern.compile("[A-Z_]{1,40}");
+    private static final int SEE_OTHER = 303;
+    private static final int MAX_RETURN_TO_LENGTH = 1024;
     private static final String ACCOUNT_PATH = "/velode-identity/account/";
     private static final String SECOND_FACTOR_STEP = "second-factor";
     private static final Set<String> ACCOUNT_STEPS = Set.of(SECOND_FACTOR_STEP, "authenticator/setup",
@@ -59,11 +74,14 @@ class VelodeIdentityFilter extends HttpFilter {
 
     private final transient VelodeIdentity identity;
     private final String appOrigin;
+    private final String loginPage;
     private final transient SecureRandom random;
 
-    VelodeIdentityFilter(VelodeIdentity identity, String appOrigin, SecureRandom random) {
+    /** @param loginPage path of the application's own sign-in page, as {@code velode.identity.login-page} gives it */
+    VelodeIdentityFilter(VelodeIdentity identity, String appOrigin, String loginPage, SecureRandom random) {
         this.identity = identity;
         this.appOrigin = appOrigin;
+        this.loginPage = loginPage;
         this.random = random;
     }
 
@@ -74,6 +92,7 @@ class VelodeIdentityFilter extends HttpFilter {
         switch (path) {
             case LOGIN_PATH -> login(request, response);
             case VelodeIdentity.CALLBACK_PATH -> callback(request, response);
+            case VelodeIdentity.OAUTH_CALLBACK_PATH -> oauthCallback(request, response);
             case LOGOUT_PATH -> logout(request, response);
             default -> {
                 if (path.startsWith(FLOW_PATH)) {
@@ -123,8 +142,13 @@ class VelodeIdentityFilter extends HttpFilter {
                 options(response);
                 return;
             }
+            if (OAUTH_START_STEP.equals(step)) {
+                oauthStart(body, request, response);
+                return;
+            }
             String client = request.getRemoteAddr();
-            Optional<LoginFlow> flow = flowCookie(request);
+            // An authenticator code may continue an email sign-in or a provider sign-in alike.
+            Optional<LoginFlow> flow = flowCookie(request).map(FlowCookie::flow);
             if (!"start".equals(step) && flow.isEmpty()) {
                 json(response, HttpServletResponse.SC_BAD_REQUEST, Map.of("error", "NO_FLOW"));
                 return;
@@ -137,8 +161,97 @@ class VelodeIdentityFilter extends HttpFilter {
             };
             respond(result, request, response);
         } catch (IdentityUnavailableException exception) {
-            json(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, Map.of("error", "IDENTITY_UNAVAILABLE"));
+            json(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, Map.of("error", IDENTITY_UNAVAILABLE));
         }
+    }
+
+    /**
+     * Starts a provider sign-in and answers where to send the browser. The flow, the provider and where to land
+     * afterwards stay in the flow cookie, which the provider's return to {@link VelodeIdentity#OAUTH_CALLBACK_PATH}
+     * carries back: it is a top-level navigation, which {@code SameSite=Lax} cookies follow.
+     */
+    private void oauthStart(Map<String, Object> body, HttpServletRequest request, HttpServletResponse response)
+        throws IOException {
+        String provider = text(body, "provider");
+        OAuthStart started = identity.startOAuthLogin(provider, request.getRemoteAddr(), text(body, "turnstileToken"));
+        if (started.failed()) {
+            String error = OAUTH_START_ERRORS.contains(started.error()) ? started.error() : IDENTITY_UNAVAILABLE;
+            json(response, status(error), Map.of("error", error));
+            return;
+        }
+        // A browser drops a cookie over 4 KB, which would end the sign-in at the callback.
+        String returnTo = localPath(text(body, RETURN_PARAMETER));
+        FlowCookie flow = new FlowCookie(started.flow(), provider,
+            returnTo.length() > MAX_RETURN_TO_LENGTH ? HOME : returnTo);
+        response.addCookie(cookie(FLOW_COOKIE, flow.value(), FLOW_TTL, request));
+        Map<String, String> fields = new LinkedHashMap<>();
+        fields.put("next", "REDIRECT");
+        fields.put("url", started.authorizationUrl());
+        json(response, HttpServletResponse.SC_OK, fields);
+    }
+
+    /**
+     * The provider returns the browser here, from its own site, so no origin check applies: the flow cookie, which
+     * only this application sets, and the state Identity compares are what tie the return to the sign-in this browser
+     * started. Every answer is a redirect, to where the sign-in started from once it is done and otherwise to the
+     * application's sign-in page; nothing of the request reaches either address.
+     */
+    private void oauthCallback(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        response.setHeader("Cache-Control", "no-store");
+        // The address carries the provider's one-time code; no page reached from here may see it.
+        response.setHeader("Referrer-Policy", "no-referrer");
+        if (!"GET".equals(request.getMethod())) {
+            response.setHeader("Allow", "GET");
+            response.sendError(HttpServletResponse.SC_METHOD_NOT_ALLOWED, "The provider returns with a GET");
+            return;
+        }
+        Optional<FlowCookie> flow = flowCookie(request).filter(FlowCookie::fromProvider);
+        if (flow.isEmpty()) {
+            signInFailed("NO_FLOW", request, response);
+            return;
+        }
+        LoginStep step;
+        try {
+            step = identity.completeOAuthLogin(flow.get().flow(), request.getParameter("state"),
+                request.getParameter("code"), request.getParameter("error"), request.getParameter("iss"),
+                request.getRemoteAddr());
+        } catch (IdentityUnavailableException exception) {
+            signInFailed(IDENTITY_UNAVAILABLE, request, response);
+            return;
+        }
+        if (step.failed()) {
+            signInFailed(step.error(), request, response);
+            return;
+        }
+        String returnTo = flow.get().returnTo();
+        switch (step.next()) {
+            case DONE -> {
+                signedIn(step.session(), request, response);
+                seeOther(response, request.getContextPath() + returnTo);
+            }
+            case TOTP -> {
+                // The same flow continues with the authenticator code on the application's sign-in page.
+                response.addCookie(cookie(FLOW_COOKIE, flow.get().value(), FLOW_TTL, request));
+                seeOther(response, request.getContextPath() + loginPage + "?step=totp&" + RETURN_PARAMETER + "="
+                    + URLEncoder.encode(returnTo, StandardCharsets.UTF_8));
+            }
+            case HOSTED_LOGIN -> signInFailed("HOSTED_LOGIN", request, response);
+            default -> signInFailed(LoginStep.LOGIN_FAILED, request, response);
+        }
+    }
+
+    /** Ends the flow and tells the sign-in page why, only ever with a code: nothing else of the request is echoed. */
+    private void signInFailed(String error, HttpServletRequest request, HttpServletResponse response) {
+        response.addCookie(cookie(FLOW_COOKIE, "", Duration.ZERO, request));
+        String code = error != null && ERROR_CODE.matcher(error).matches() ? error : LoginStep.LOGIN_FAILED;
+        seeOther(response, request.getContextPath() + loginPage + "?error="
+            + URLEncoder.encode(code, StandardCharsets.UTF_8));
+    }
+
+    /** A 303 makes the browser load the next page with a GET, whatever brought it here. */
+    private static void seeOther(HttpServletResponse response, String location) {
+        response.setStatus(SEE_OTHER);
+        response.setHeader("Location", location);
     }
 
     /**
@@ -256,11 +369,12 @@ class VelodeIdentityFilter extends HttpFilter {
             json(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, Map.of("error", LoginStep.NOT_CONNECTED));
             return;
         }
-        Map<String, String> fields = new LinkedHashMap<>();
+        Map<String, Object> fields = new LinkedHashMap<>();
         if (options.get().turnstileSiteKey() != null) {
             fields.put("turnstileSiteKey", options.get().turnstileSiteKey());
             fields.put("turnstileAction", options.get().turnstileAction());
         }
+        fields.put("providers", options.get().providers());
         json(response, HttpServletResponse.SC_OK, fields);
     }
 
@@ -273,18 +387,24 @@ class VelodeIdentityFilter extends HttpFilter {
             // The sign-in continues on Identity's page, so this flow is over.
             response.addCookie(cookie(FLOW_COOKIE, "", Duration.ZERO, request));
         } else if (step.next() == LoginStep.Next.DONE) {
-            Duration lifetime = Duration.between(Instant.now(), step.session().expiresAt());
-            response.addCookie(cookie(VelodeIdentity.SESSION_COOKIE, step.session().token(), lifetime, request));
-            response.addCookie(cookie(FLOW_COOKIE, "", Duration.ZERO, request));
+            signedIn(step.session(), request, response);
         } else {
-            response.addCookie(cookie(FLOW_COOKIE, step.flow().id() + "." + step.flow().secret(), FLOW_TTL, request));
+            response.addCookie(cookie(FLOW_COOKIE, new FlowCookie(step.flow(), null, null).value(), FLOW_TTL, request));
         }
         json(response, HttpServletResponse.SC_OK, Map.of("next", step.next().name()));
     }
 
+    /** The user's session goes in its cookie and the flow that led to it ends. */
+    private static void signedIn(IdentitySession session, HttpServletRequest request, HttpServletResponse response) {
+        Duration lifetime = Duration.between(Instant.now(), session.expiresAt());
+        response.addCookie(cookie(VelodeIdentity.SESSION_COOKIE, session.token(), lifetime, request));
+        response.addCookie(cookie(FLOW_COOKIE, "", Duration.ZERO, request));
+    }
+
     private static int status(String error) {
         return switch (error) {
-            case "INVALID_CODE", "TURNSTILE_REJECTED", "VALIDATION_ERROR" -> HttpServletResponse.SC_BAD_REQUEST;
+            case "INVALID_CODE", "TURNSTILE_REJECTED", "VALIDATION_ERROR", "PROVIDER_UNAVAILABLE" ->
+                HttpServletResponse.SC_BAD_REQUEST;
             case "ACCESS_DENIED" -> HttpServletResponse.SC_FORBIDDEN;
             case "LOCKED" -> LOCKED;
             case "RATE_LIMITED" -> TOO_MANY_REQUESTS;
@@ -292,13 +412,28 @@ class VelodeIdentityFilter extends HttpFilter {
         };
     }
 
-    private static Optional<LoginFlow> flowCookie(HttpServletRequest request) {
-        String[] parts = cookieValue(request, FLOW_COOKIE).split("\\.", 2);
+    /**
+     * The flow in the cookie: {@code id.secret} for an email sign-in, followed by {@code .provider.returnTo} for a
+     * provider sign-in. Flow secrets are base64url and provider names lowercase letters, digits and hyphens, so the
+     * dots separate them; where to land afterwards is base64url too, and checked again when it is read.
+     */
+    private static Optional<FlowCookie> flowCookie(HttpServletRequest request) {
+        String[] parts = cookieValue(request, FLOW_COOKIE).split("\\.", -1);
+        if ((parts.length != 2 && parts.length != 4) || parts[1].isEmpty()) {
+            return Optional.empty();
+        }
+        LoginFlow flow;
         try {
-            return parts.length == 2 ? Optional.of(new LoginFlow(UUID.fromString(parts[0]), parts[1])) : Optional.empty();
+            flow = new LoginFlow(UUID.fromString(parts[0]), parts[1]);
         } catch (IllegalArgumentException exception) {
             return Optional.empty();
         }
+        if (parts.length == 2) {
+            return Optional.of(new FlowCookie(flow, null, null));
+        }
+        return VelodeIdentity.PROVIDER.matcher(parts[2]).matches()
+            ? Optional.of(new FlowCookie(flow, parts[2], localPath(decoded(parts[3]))))
+            : Optional.empty();
     }
 
     /** A small JSON object, or null when the body is too large or not one. */
@@ -460,6 +595,30 @@ class VelodeIdentityFilter extends HttpFilter {
             }
         }
         return "";
+    }
+
+    /**
+     * A sign-in on the application's own page, as its cookie keeps it.
+     *
+     * @param provider the provider of a provider sign-in, null for an email sign-in
+     * @param returnTo where a provider sign-in lands once done, a path inside this application
+     */
+    private record FlowCookie(LoginFlow flow, String provider, String returnTo) {
+
+        boolean fromProvider() {
+            return provider != null;
+        }
+
+        String value() {
+            String value = flow.id() + "." + flow.secret();
+            return provider == null ? value : value + "." + provider + "." + Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(returnTo.getBytes(StandardCharsets.UTF_8));
+        }
+
+        @Override
+        public String toString() {
+            return "FlowCookie[flow=" + flow + ", provider=" + provider + "]";
+        }
     }
 
     private static Cookie cookie(String name, String value, Duration lifetime, HttpServletRequest request) {

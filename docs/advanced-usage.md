@@ -58,6 +58,11 @@ A session in use is confirmed again during the last second of that time, away fr
 working does not wait for Identity; a confirmation is never trusted for longer than the configured time. A session
 Identity refuses is remembered for the same time.
 
+`velode.identity.login-page` is the path of the application's own sign-in page (default `/login`), where a provider
+sign-in started there returns when it needs the authenticator code or fails; see
+[provider buttons](#provider-buttons-on-your-own-page-headless). It must start with a single `/` and have no query or
+fragment, or the application does not start.
+
 `velode.identity.verification-cache-size` is how many sessions a replica remembers at once (default `100000`, about
 a hundred bytes each). When it is full the remembered sessions keep being answered from memory and the others are
 asked about on every call, so set it above the number of users at work on one replica.
@@ -73,17 +78,19 @@ reached; the connector's own sign-in addresses answer `503` in that case.
 
 ## Your Own Sign-In Page
 
-An application can show email sign-in on its own page, with its own design, instead of linking to Identity's page.
+An application can show email sign-in, and buttons for the organization's providers such as Google, on its own page,
+with its own design, instead of linking to Identity's page.
 Identity still decides every step; the page only collects what the user types and sends it to the connector, which
 is the only thing that talks to Identity. Requires Identity with the `login-flow` protocol.
 
 | Request | Body | Success |
 | --- | --- | --- |
-| `GET /velode-identity/flow/options` | — | `{"turnstileSiteKey", "turnstileAction"}` when Turnstile is required, else `{}` |
+| `GET /velode-identity/flow/options` | — | `{"turnstileSiteKey", "turnstileAction"}` when Turnstile is required, and `"providers"` |
 | `POST /velode-identity/flow/start` | `{"email", "turnstileToken"?}` | `{"next":"EMAIL_CODE"}` |
 | `POST /velode-identity/flow/resend` | `{"turnstileToken"?}` | `{"next":"EMAIL_CODE"}` |
 | `POST /velode-identity/flow/code` | `{"code"}` | `{"next":"TOTP"}`, `{"next":"DONE"}` or `{"next":"HOSTED_LOGIN"}` |
 | `POST /velode-identity/flow/totp` | `{"code"}` | `{"next":"DONE"}` |
+| `POST /velode-identity/flow/oauth-start` | `{"provider", "returnTo"?, "turnstileToken"?}` | `{"next":"REDIRECT","url"}`; see [provider buttons](#provider-buttons-on-your-own-page-headless) |
 
 ```js
 async function step(name, body) {
@@ -110,10 +117,57 @@ origin: a `POST` whose `Origin` differs from `velode.identity.app-url`, or whose
 When `options` names a site key, render Cloudflare Turnstile with that key and action and send its token with
 `start` and `resend`; the application's host must be in the widget's hostnames. Identity applies its limits and
 lockouts to the browser's address: behind a proxy, set `server.forward-headers-strategy` so `getRemoteAddr()` is the
-browser's. Codes for these sign-ins name the application and have no magic link. OAuth providers still use the
-redirect sign-in, and sign-ins on an application's own page are not shared with other applications.
-`VelodeIdentity` offers the same steps as `loginOptions`, `startLogin`, `resendLoginCode`, `submitLoginCode` and
-`submitAuthenticatorCode` for applications that keep the flow themselves.
+browser's. Codes for these sign-ins name the application and have no magic link. Sign-ins on an application's own
+page are not shared with other applications. `VelodeIdentity` offers the same steps as `loginOptions`, `startLogin`,
+`resendLoginCode`, `submitLoginCode` and `submitAuthenticatorCode` for applications that keep the flow themselves.
+
+### Provider Buttons On Your Own Page (Headless)
+
+The same page can offer "Continue with Google" for the providers the organization has turned on, which `options`
+lists in `providers` (`["google"]`, or `[]`). The browser never visits Identity: it goes to the provider and comes back
+to the application, and the connector hands the result to Identity, which trades it with the provider and applies the
+same account, lockout, second-factor and access rules as its own provider sign-in. Requires Identity with the headless
+provider steps of the `login-flow` protocol; against an older one `providers` is empty and `oauth-start` answers
+`503` `{"error":"IDENTITY_UNAVAILABLE"}`.
+
+```js
+const { providers } = await (await fetch("/velode-identity/flow/options")).json();
+async function continueWith(provider) { // e.g. "google", from providers
+  const answer = await step("oauth-start", { provider, returnTo: "/calendar", turnstileToken });
+  if (answer.next === "REDIRECT") location.assign(answer.url); // else show answer.error
+}
+// Back on the sign-in page, read the query the connector added:
+const query = new URLSearchParams(location.search);
+if (query.get("step") === "totp") { /* ask for the code, step("totp", { code }), then go to query.get("returnTo") */ }
+if (query.get("error")) { /* show a message for the code, such as OAUTH_CANCELLED */ }
+```
+
+`oauth-start` follows the rules of the other steps (JSON, the page's own origin, the Turnstile token when `options`
+names a site key) and answers the provider's address, always HTTPS. `returnTo` is where the user lands once signed in,
+a path of the application (`/` otherwise). The provider returns the browser to `GET /velode-identity/oauth/callback`,
+which the connector serves and which answers `303`:
+
+- signed in: the session cookie is set and the browser goes to `returnTo`;
+- the account has an authenticator: to `{login-page}?step=totp&returnTo=…`, where the page sends the code to
+  `flow/totp` as for an email sign-in, with the same flow cookie;
+- otherwise to `{login-page}?error=CODE`: `OAUTH_CANCELLED` (the user turned the provider down), `OAUTH_FAILED`,
+  `UNKNOWN_EMAIL`, `UNVERIFIED_EMAIL`, `AMBIGUOUS_EMAIL`, `ACCESS_DENIED`, `LOCKED`, `RATE_LIMITED`,
+  `HOSTED_LOGIN` (the account's only second factor is a security key: offer `/velode-identity/login`), `NO_FLOW`
+  (the sign-in expired after 20 minutes, was already used or started in another browser), `LOGIN_FAILED`, or
+  `NOT_CONNECTED` or `IDENTITY_UNAVAILABLE`.
+
+`{login-page}` is `velode.identity.login-page`, `/login` unless configured: a path of the application, without a query.
+`oauth-start` failures answer `{"error": CODE}` like the other steps: `PROVIDER_UNAVAILABLE` (`400`),
+`TURNSTILE_REJECTED`, `VALIDATION_ERROR`, `LOCKED`, `RATE_LIMITED`, and `INVALID_REDIRECT_URI`, `NOT_CONNECTED` or
+`IDENTITY_UNAVAILABLE` (`503`).
+
+In the provider's console, such as the organization's OAuth client in Google Cloud, add the application's callback
+as an authorized redirect URI: `{app-url}/velode-identity/oauth/callback`, for example
+`https://app.example.com/velode-identity/oauth/callback`. Identity only starts a sign-in for that address of the
+application's own origin. With Spring Security, permit `GET /velode-identity/oauth/callback` (permitting
+`/velode-identity/**` covers it); it needs no CSRF exclusion, and `/velode-identity/flow/**`, where `oauth-start`
+lives, is already excluded or sends the CSRF header. `VelodeIdentity` offers `startOAuthLogin` and
+`completeOAuthLogin`, and `LoginOptions.providers()`, for applications that keep the flow themselves.
 
 ## Two-Step Verification In Your Settings
 
