@@ -5,8 +5,8 @@
 	<parent>
 		<groupId>org.springframework.boot</groupId>
 		<artifactId>spring-boot-starter-parent</artifactId>
-		<!-- Oldest Spring Boot line a connected application runs on; the connector also runs on 4.x. -->
-		<version>3.5.16</version>
+		<!-- Oldest Spring Boot line a connected application runs on; the connector also runs on later 4.x lines. -->
+		<version>4.0.10</version>
 		<relativePath/>
 	</parent>
 	<groupId>com.velode</groupId>

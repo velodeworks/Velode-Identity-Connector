@@ -14,7 +14,7 @@ Identity authenticates users and controls application access; the application ow
 - Two-step verification with an authenticator app, turned on and off from the application's own settings.
 - Key rotation and reconnection shared safely between replicas.
 
-Requires Java 21 and Spring Boot 3.5 or 4.x with a servlet stack.
+Requires Java 21 and Spring Boot 4.x with a servlet stack.
 
 ## Guides
 

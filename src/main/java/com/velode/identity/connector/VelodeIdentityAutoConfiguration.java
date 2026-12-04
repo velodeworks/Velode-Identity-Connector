@@ -21,10 +21,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 /**
  * Connects the application to Velode Identity as soon as {@code velode.identity.url} is set.
  */
-@AutoConfiguration(afterName = {
-    "org.springframework.boot.autoconfigure.jdbc.JdbcTemplateAutoConfiguration",
-    "org.springframework.boot.jdbc.autoconfigure.JdbcTemplateAutoConfiguration"
-})
+@AutoConfiguration(afterName = "org.springframework.boot.jdbc.autoconfigure.JdbcTemplateAutoConfiguration")
 @ConditionalOnProperty(prefix = "velode.identity", name = "url")
 @EnableConfigurationProperties(VelodeIdentityProperties.class)
 public class VelodeIdentityAutoConfiguration {

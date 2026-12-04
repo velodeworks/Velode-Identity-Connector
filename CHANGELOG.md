@@ -4,6 +4,9 @@
 
 ### Upgrade Notes
 
+- Requires Spring Boot 4.x. Spring Boot 3.5 is no longer supported: Spring Framework 6.2 receives no open-source
+  security fixes, such as the one for CVE-2026-59281 (GHSA-549f-4rpc-3rw9). An application on Spring Boot 3.5 moves
+  to Spring Boot 4 before it upgrades.
 - Provider sign-in on the application's own page needs an Identity with the headless OAuth steps of the `login-flow`
   protocol; against an older one `oauth-start` answers `503` `{"error":"IDENTITY_UNAVAILABLE"}` and `providers` is
   empty. Nothing changes for an application that does not use it.
