@@ -106,16 +106,38 @@ returns the browser to the application. The connector follows it only when it is
 
 | Call | Body | Answer |
 | --- | --- | --- |
-| `/login-flow/options` | — | `turnstileSiteKey` and `turnstileAction` when Turnstile is required |
+| `/login-flow/options` | — | `turnstileSiteKey` and `turnstileAction` when Turnstile is required; `providers` |
 | `/login-flow/start` | `email`, `clientAddress`, `turnstileToken`? | `next: EMAIL_CODE`, `flowId`, `flowSecret` |
 | `/login-flow/resend` | `flowId`, `flowSecret`, `clientAddress`, `turnstileToken`? | `next: EMAIL_CODE` |
 | `/login-flow/email-code` | `flowId`, `flowSecret`, `code`, `clientAddress` | `next: TOTP`, or `next: DONE` with a session |
 | `/login-flow/totp` | `flowId`, `flowSecret`, `code`, `clientAddress` | `next: DONE` with a session |
+| `/login-flow/oauth-start` | `provider`, `redirectUri`, `clientAddress`, `turnstileToken`? | `next: OAUTH_REDIRECT`, `flowId`, `flowSecret`, `authorizationUrl` |
+| `/login-flow/oauth-callback` | `flowId`, `flowSecret`, `state`?, `code`?, `error`?, `iss`?, `clientAddress` | `next: TOTP`, `next: HOSTED_LOGIN`, or `next: DONE` with a session |
 
 A session is `userId`, `email`, `sessionToken` and `expiresAt`, as in `/session/exchange`. `start` answers
 `EMAIL_CODE` whether or not the address has an account. `clientAddress` is the browser's address, to which Identity
 applies its limits. Error codes include `INVALID_CODE`, `TURNSTILE_REJECTED`, `VALIDATION_ERROR`, `ACCESS_DENIED`,
 `LOCKED` and `RATE_LIMITED`.
+
+### Provider Sign-In
+
+`providers` lists the registration ids, such as `google`, of the providers the organization has turned on with
+credentials; an Identity before provider sign-in on the application's own page omits it, and the connector reads it
+as none. `oauth-start` starts a sign-in with one of them. `redirectUri` is `{app-url}/velode-identity/oauth/callback`
+and must be the application's own exactly. `authorizationUrl` is the provider's page, carrying the state, nonce and
+PKCE challenge of a flow Identity keeps for ten minutes; the connector sends the browser there only over HTTPS.
+
+The provider returns the browser to the callback, and the connector forwards its `state`, `code`, `error` and `iss`
+parameters to `oauth-callback` as they are. Identity uses the flow once, compares the state in constant time, trades
+the code with the provider itself, since it holds the client secret, and applies the same account, lockout,
+second-factor and access rules as its own provider sign-in. `TOTP` keeps the same flow for `/login-flow/totp`;
+`HOSTED_LOGIN` means the account's only second factor is a security key. As with the other steps, the connector
+calls `/verify` with a `DONE` session's token before handing it to the application.
+
+`oauth-start` errors include `PROVIDER_UNAVAILABLE`, `INVALID_REDIRECT_URI`, `TURNSTILE_REJECTED`, `LOCKED` and
+`RATE_LIMITED`. `oauth-callback` errors include `NO_FLOW` (an unknown, expired or used flow, or a wrong secret or
+state, without saying which), `OAUTH_CANCELLED`, `OAUTH_FAILED`, `UNKNOWN_EMAIL`, `UNVERIFIED_EMAIL`,
+`AMBIGUOUS_EMAIL`, `ACCESS_DENIED`, `LOCKED` and `RATE_LIMITED`.
 
 ## The User's Second Factor
 

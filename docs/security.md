@@ -74,6 +74,20 @@ names another site, or when it carries neither header, so another site's form ca
 - A session is set only after Identity confirms that the token it issued belongs to the same user.
 - Identity applies Turnstile, rate limits and lockouts to the browser's address.
 
+**Provider sign-in on the application's own page** (`/velode-identity/flow/oauth-start` and
+`/velode-identity/oauth/callback`):
+
+- Starting it is a JSON step with the checks above. The connector sends the browser only to an HTTPS authorization
+  address, and Identity starts a sign-in only for the application's own callback.
+- The provider's return is a cross-site navigation, so the callback has no origin check. What ties it to the sign-in
+  this browser started is the flow cookie, `HttpOnly` and `SameSite=Lax`, which top-level navigations carry, and the
+  state, nonce and PKCE verifier Identity keeps and checks. Identity uses each flow once, before asking the provider,
+  and keeps the provider's client secret: the application never sees it or the provider's tokens.
+- The callback is never cached and sends no `Referer`, so the provider's code does not leak. It only redirects:
+  to `returnTo`, which accepts only paths inside the application and is checked again when the cookie is read, or to
+  `velode.identity.login-page` with an error code of capital letters and underscores. Nothing else of the request or
+  of Identity's answer reaches either address.
+
 **The user's second factor** (`/velode-identity/account/*`):
 
 - The same JSON, size and origin checks as the sign-in steps; the user is always the one the session cookie names.
@@ -93,7 +107,9 @@ names another site, or when it carries neither header, so another site's form ca
   `currentUser` on every protected route and apply the application's own roles.
 - **Protect the application's own state-changing routes against CSRF.** `SameSite=Lax` stops most cross-site
   requests, but not those from sibling subdomains. With Spring Security, keep CSRF protection on for the application's
-  routes; exclude `/velode-identity/flow/**` and `/velode-identity/account/**` or send the CSRF header with those requests. Spring Security checks a
+  routes; exclude `/velode-identity/flow/**` and `/velode-identity/account/**` or send the CSRF header with those requests.
+  `/velode-identity/oauth/callback` is a `GET`, which CSRF protection does not check, so it needs no exclusion.
+  Spring Security checks a
   request before the connector sees it, so the sign-out form needs the same: send the CSRF token with it or exclude
   `/velode-identity/logout`.
 - **Keep the connector current.** Only the latest minor version receives security fixes.

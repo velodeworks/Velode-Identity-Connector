@@ -8,6 +8,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import org.springframework.boot.json.BasicJsonParser;
@@ -148,12 +150,24 @@ class IdentityClient {
             : Map.of();
     }
 
-    /** A flat object: booleans as they are and every other value as escaped text, which is all the connector writes. */
+    /**
+     * A flat object: booleans as they are, lists as arrays of escaped text and every other value as escaped text,
+     * which is all the connector writes.
+     */
     static String json(Map<String, ?> body) {
         return body.entrySet().stream()
-            .map(entry -> '"' + entry.getKey() + "\":" + (entry.getValue() instanceof Boolean flag
-                ? flag.toString() : '"' + escape(String.valueOf(entry.getValue())) + '"'))
+            .map(entry -> '"' + entry.getKey() + "\":" + value(entry.getValue()))
             .collect(Collectors.joining(",", "{", "}"));
+    }
+
+    private static String value(Object value) {
+        if (value instanceof Boolean flag) {
+            return flag.toString();
+        }
+        if (value instanceof Collection<?> values) {
+            return values.stream().map(IdentityClient::value).collect(Collectors.joining(",", "[", "]"));
+        }
+        return '"' + escape(String.valueOf(value)) + '"';
     }
 
     private static String escape(String value) {
@@ -188,6 +202,13 @@ class IdentityClient {
         String text(String field) {
             Object value = data.get(field);
             return value == null ? null : value.toString();
+        }
+
+        /** The texts of an array field; empty when the field is missing or not an array. */
+        List<String> texts(String field) {
+            return data.get(field) instanceof List<?> values
+                ? values.stream().filter(String.class::isInstance).map(String.class::cast).toList()
+                : List.of();
         }
     }
 }
