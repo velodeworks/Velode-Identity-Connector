@@ -15,18 +15,13 @@ GET https://identity.example.com/o/{organizationId}/.well-known/velode-identity
 ```
 
 ```json
-{"success": true, "data": {"organizationId": "…", "loginUrl": "https://identity.example.com/o/…/login",
-  "apiUrl": "https://identity.example.com/api/organizations/…"}}
+{"success": true, "data": {"organizationId": "…", "apiUrl": "https://identity.example.com/api/organizations/…"}}
 ```
 
-| Address | Used by |
-| --- | --- |
-| `loginUrl` | The browser, for the sign-in page |
-| `apiUrl` | The connector, as the base of every call below |
-
-The connector deduces neither. It believes them only when both are on the host of the address it was given and
-the document names the same organization, since the connection key and session tokens travel there; otherwise
-sign-in answers `503`.
+`apiUrl` is the base of every call below. The connector does not deduce it. It believes it only when it is on the
+host of the address it was given and the document names the same organization, since the connection key and
+session tokens travel there; otherwise every step answers `503`. Anything else in the document is ignored. No
+browser is ever sent to an address of Identity, so the address may be one only the application's server reaches.
 
 ## Requests And Answers
 
@@ -58,11 +53,8 @@ since another replica may have replaced the key, and asks to be approved again i
 
 | Call | Body | Answer |
 | --- | --- | --- |
-| `/connection` | `origin`, `name`, `key`, `callbackPath`, `invitation`? | `status`: `PENDING` with an approval `code`, or `CONNECTED` with `appSlug`; `403` when an invitation is needed |
+| `/connection` | `origin`, `name`, `key`, `invitation`? | `status`: `PENDING` with an approval `code`, or `CONNECTED` with `appSlug`; `403` when an invitation is needed |
 | `/connection/rotate` | `newKey` | `204` once the new key replaces the one in the header |
-
-`callbackPath` is `/velode-identity/callback`, the path of the application's origin Identity returns a sign-in to;
-the administrator sees it before approving and Identity returns a sign-in to no other address.
 
 `invitation` is 43 characters of unpadded base64url that an administrator creates in the panel for the application's
 exact origin. It works once and for one hour. Identity needs it with a key it has not seen and ignores it with one
@@ -84,39 +76,32 @@ The connector calls `/connection` with a new key every ten seconds until an admi
 key with `/connection/rotate` when it is due. It stores the replacement before sending it, so a crash after Identity
 accepts it does not lose the connection.
 
-## Redirect Sign-In
-
-1. The connector sends the browser to
-   `{loginUrl}?appSlug={appSlug}&returnTo={app-url}/velode-identity/callback&state={state}`. `returnTo` must be the
-   application's callback exactly; anything else answers `400` before the user signs in.
-2. Identity signs the user in and returns to the callback with `velode_identity_code` and `velode_identity_state`.
-3. The connector checks the state and trades the code:
+## Sessions
 
 | Call | Body | Answer |
 | --- | --- | --- |
-| `/session/exchange` | `code` | `userId`, `email`, `sessionToken`, `expiresAt` (ISO-8601) |
 | `/verify` | `token` | `userId`, `email` while the session is valid and the user may enter the application |
-| `/session/revoke` | `token` | `200` with `signOutUrl` when the session was ended, `204` when there was none to end |
+| `/session/revoke` | `token` | `2xx` once Identity no longer accepts the token |
 
-`/session/revoke` makes Identity stop accepting the token at once. `signOutUrl` is on Identity's host and valid
-for a minute: the connector sends the browser there, Identity ends the user's own sign-in to the organization and
-returns the browser to the application. The connector follows it only when it is on the host it was given.
+`/session/revoke` makes Identity stop accepting the token at once. The connector reads nothing from its answer and
+sends the browser nowhere.
 
 ## Sign-In On The Application's Own Page
 
 | Call | Body | Answer |
 | --- | --- | --- |
-| `/login-flow/options` | — | `turnstileSiteKey` and `turnstileAction` when Turnstile is required; `providers` |
-| `/login-flow/start` | `email`, `clientAddress`, `turnstileToken`? | `next: EMAIL_CODE`, `flowId`, `flowSecret` |
-| `/login-flow/resend` | `flowId`, `flowSecret`, `clientAddress`, `turnstileToken`? | `next: EMAIL_CODE` |
-| `/login-flow/email-code` | `flowId`, `flowSecret`, `code`, `clientAddress` | `next: TOTP`, or `next: DONE` with a session |
-| `/login-flow/totp` | `flowId`, `flowSecret`, `code`, `clientAddress` | `next: DONE` with a session |
-| `/login-flow/oauth-start` | `provider`, `redirectUri`, `clientAddress`, `turnstileToken`? | `next: OAUTH_REDIRECT`, `flowId`, `flowSecret`, `authorizationUrl` |
-| `/login-flow/oauth-callback` | `flowId`, `flowSecret`, `state`?, `code`?, `error`?, `iss`?, `clientAddress` | `next: TOTP`, `next: HOSTED_LOGIN`, or `next: DONE` with a session |
+| `/login-flow/options` | — | `turnstileSiteKey` with `turnstileAction` and `secondFactorTurnstileAction` for the steps that require Turnstile; `providers` |
+| `/login-flow/start` | `email`, `turnstileToken`? | `next: EMAIL_CODE`, `flowId`, `flowSecret` |
+| `/login-flow/resend` | `flowId`, `flowSecret`, `turnstileToken`? | `next: EMAIL_CODE` |
+| `/login-flow/email-code` | `flowId`, `flowSecret`, `code` | `next: TOTP`, or `next: DONE` with a session |
+| `/login-flow/totp` | `flowId`, `flowSecret`, `code`, `turnstileToken`? | `next: DONE` with a session |
+| `/login-flow/oauth-start` | `provider`, `redirectUri`, `turnstileToken`? | `next: OAUTH_REDIRECT`, `flowId`, `flowSecret`, `authorizationUrl` |
+| `/login-flow/oauth-callback` | `flowId`, `flowSecret`, `state`?, `code`?, `error`?, `iss`? | `next: TOTP`, or `next: DONE` with a session |
 
-A session is `userId`, `email`, `sessionToken` and `expiresAt`, as in `/session/exchange`. `start` answers
-`EMAIL_CODE` whether or not the address has an account. `clientAddress` is the browser's address, to which Identity
-applies its limits. Error codes include `INVALID_CODE`, `TURNSTILE_REJECTED`, `VALIDATION_ERROR`, `ACCESS_DENIED`,
+Every step but `options` also carries `clientAddress`, the browser's address, to which Identity applies its limits
+and lockouts, and `userAgent`, what the browser calls itself (512 characters at most), which Identity records with
+the address. A session is `userId`, `email`, `sessionToken` and `expiresAt` (ISO-8601). `start` answers
+`EMAIL_CODE` whether or not the address has an account. Error codes include `INVALID_CODE`, `TURNSTILE_REJECTED`, `VALIDATION_ERROR`, `ACCESS_DENIED`,
 `LOCKED` and `RATE_LIMITED`.
 
 ### Provider Sign-In
@@ -130,9 +115,9 @@ PKCE challenge of a flow Identity keeps for ten minutes; the connector sends the
 The provider returns the browser to the callback, and the connector forwards its `state`, `code`, `error` and `iss`
 parameters to `oauth-callback` as they are. Identity uses the flow once, compares the state in constant time, trades
 the code with the provider itself, since it holds the client secret, and applies the same account, lockout,
-second-factor and access rules as its own provider sign-in. `TOTP` keeps the same flow for `/login-flow/totp`;
-`HOSTED_LOGIN` means the account's only second factor is a security key. As with the other steps, the connector
-calls `/verify` with a `DONE` session's token before handing it to the application.
+second-factor and access rules as its own provider sign-in. `TOTP` keeps the same flow for `/login-flow/totp`. As
+with the other steps, the connector calls `/verify` with a `DONE` session's token before handing it to the
+application.
 
 `oauth-start` errors include `PROVIDER_UNAVAILABLE`, `INVALID_REDIRECT_URI`, `TURNSTILE_REJECTED`, `LOCKED` and
 `RATE_LIMITED`. `oauth-callback` errors include `NO_FLOW` (an unknown, expired or used flow, or a wrong secret or
@@ -144,13 +129,13 @@ state, without saying which), `OAUTH_CANCELLED`, `OAUTH_FAILED`, `UNKNOWN_EMAIL`
 | Call | Body | Answer |
 | --- | --- | --- |
 | `/account/second-factor` | `token` | `authenticator`, `securityKeys` |
-| `/account/authenticator/setup` | `token`, `clientAddress` | `setupId`, `manualKey`, `otpauthUri`, `qrDataUri`, `expiresAt` |
+| `/account/authenticator/setup` | `token` | `setupId`, `manualKey`, `otpauthUri`, `qrDataUri`, `expiresAt` |
 | `/account/authenticator/resend` | `token`, `setupId`, `manualKey` | `authenticator`, `securityKeys` |
 | `/account/authenticator/confirm` | `token`, `setupId`, `manualKey`, `emailCode`, `code` | `authenticator`, `securityKeys` |
-| `/account/authenticator/disable` | `token`, `code`, `clientAddress` | `authenticator`, `securityKeys` |
+| `/account/authenticator/disable` | `token`, `code` | `authenticator`, `securityKeys` |
 
 `token` is the user's session in this application, checked as `/verify` checks it (`401 INVALID_SESSION`
-otherwise). Identity keeps only hashes of a setup's key and mailed code, so the connector keeps the key and sends it
+otherwise). Each step also carries `clientAddress` and `userAgent`, as the sign-in steps do. Identity keeps only hashes of a setup's key and mailed code, so the connector keeps the key and sends it
 back. Error codes include `INVALID_EMAIL_CODE`, `INVALID_CODE`, `SETUP_EXPIRED`, `ALREADY_ENABLED`, `NOT_ENABLED`,
 `LOCKED`, `RATE_LIMITED` and `MAIL_UNAVAILABLE`.
 

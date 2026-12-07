@@ -36,7 +36,9 @@ with the panel. The connector never logs the key, the invitation, flow secrets o
 ## Transport
 
 `velode.identity.url` and `velode.identity.app-url` must use `https`, or the application does not start.
-Plain `http` is accepted only for `localhost`, `127.0.0.1` and `[::1]` during development. The connector never follows
+Plain `http` is accepted only for `localhost`, `127.0.0.1` and `[::1]` during development. Only the application's
+server calls `velode.identity.url`, and no answer of the connector sends a browser to Identity, so that address may
+be one only the server reaches; it still must present a certificate the server trusts. The connector never follows
 redirects from Identity, so the key is only ever sent to the configured address. It reads at most 64 KB of an
 answer, many times what Identity sends, and treats a longer one as Identity being out of reach.
 
@@ -50,20 +52,13 @@ memory, under a digest of the token and never the token itself, and only when Id
 nothing is remembered when Identity is busy, failing or out of reach.
 
 Signing out is a `POST` to `/velode-identity/logout`. It makes Identity stop accepting the token, clears the
-application's cookie and what the connector remembered about its session, and sends the browser by Identity, which
-ends the user's own sign-in to the organization.
+application's cookie and what the connector remembered about its session, and leaves the browser at
+`velode.identity.signed-out-page`, a path of the application.
 Any other method answers `405`, because another site can make a browser follow a link with the session cookie.
 A `POST` is refused with `403` when its `Origin` differs from `velode.identity.app-url`, when its `Sec-Fetch-Site`
 names another site, or when it carries neither header, so another site's form cannot sign a user out either.
 
 ## Sign-In Endpoints
-
-**Redirect sign-in** (`/velode-identity/login` and `/velode-identity/callback`):
-
-- Each sign-in carries a fresh 192-bit `state`, bound to an `HttpOnly` cookie for ten minutes and compared in constant
-  time, so another site cannot complete a sign-in in the user's browser.
-- `returnTo` only accepts paths inside the application; anything else returns the user to `/`.
-- The callback is never cached and sends no `Referer`, so the one-time code does not leak.
 
 **The application's own sign-in page** (`/velode-identity/flow/*`):
 
@@ -72,7 +67,8 @@ names another site, or when it carries neither header, so another site's form ca
   refused with `403 CROSS_ORIGIN`.
 - The flow lives in an `HttpOnly` cookie for 20 minutes; page scripts never see it.
 - A session is set only after Identity confirms that the token it issued belongs to the same user.
-- Identity applies Turnstile, rate limits and lockouts to the browser's address.
+- Identity applies Turnstile, rate limits and lockouts to the browser's address. The page renders the Turnstile
+  widget; only Identity, which keeps its secret, checks the token, and only for the application's own host.
 
 **Provider sign-in on the application's own page** (`/velode-identity/flow/oauth-start` and
 `/velode-identity/oauth/callback`):

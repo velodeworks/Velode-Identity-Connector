@@ -1,0 +1,188 @@
+package com.velode.identity.connector;
+
+import com.velode.identity.connector.ConnectionManager.Connection;
+import java.time.Instant;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockFilterChain;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * The stored connection is named after the organization and the application, so it is found again when Identity is
+ * reached at another address, and the name an earlier connector gave it is still known. The application's settings
+ * reach what the connector configures for it.
+ */
+class VelodeIdentityAutoConfigurationTest {
+
+    private static final String ORGANIZATION = "891602e0-f43a-41de-a768-281aeaf8b913";
+    private static final String ANOTHER_ORGANIZATION = "0b6f1e2d-3c4a-4b5c-8d9e-0f1a2b3c4d5e";
+    private static final String IDENTITY = "https://iam.velode.io";
+    private static final String APP_URL = "https://lista.velode.io";
+
+    @Test
+    void should_NameTheStoredConnectionTheSame_when_IdentityIsReachedAtAnotherAddress() {
+        String id = storeId(IDENTITY + "/o/" + ORGANIZATION, APP_URL);
+
+        assertThat(storeId("https://identity.internal:8443/o/" + ORGANIZATION, APP_URL)).isEqualTo(id);
+        assertThat(storeId("http://localhost:8080/o/" + ORGANIZATION, APP_URL)).isEqualTo(id);
+        assertThat(storeId(IDENTITY + "/o/" + ORGANIZATION + "/", APP_URL + "/")).isEqualTo(id);
+    }
+
+    @Test
+    void should_NameTheStoredConnectionTheSame_when_TheAddressSpellsTheOrganizationInAnotherCase() {
+        String id = storeId(IDENTITY + "/o/" + ORGANIZATION, APP_URL);
+
+        assertThat(storeId(IDENTITY + "/o/" + ORGANIZATION.toUpperCase(Locale.ROOT), APP_URL)).isEqualTo(id);
+        assertThat(storeId("https://identity.internal/o/891602E0-f43a-41DE-a768-281aeaf8B913", APP_URL)).isEqualTo(id);
+    }
+
+    /** Applications and organizations that share one database each keep their own connection. */
+    @Test
+    void should_NameTheStoredConnectionApart_when_TheOrganizationOrTheApplicationIsAnother() {
+        String id = storeId(IDENTITY + "/o/" + ORGANIZATION, APP_URL);
+
+        assertThat(storeId(IDENTITY + "/o/" + ANOTHER_ORGANIZATION, APP_URL)).isNotEqualTo(id);
+        assertThat(storeId(IDENTITY + "/o/" + ORGANIZATION, "https://agenda.velode.io")).isNotEqualTo(id);
+        assertThat(storeId(IDENTITY + "/o/" + ORGANIZATION, APP_URL + ":8443")).isNotEqualTo(id);
+        assertThat(storeId(IDENTITY + "/o/" + ANOTHER_ORGANIZATION, "https://agenda.velode.io")).isNotEqualTo(id);
+    }
+
+    /**
+     * The name is what finds the connection again after an upgrade, so it is pinned: the first 16 bytes, in hex, of
+     * the SHA-256 of {@code v2}, the organization and the application's address, each on its own line.
+     */
+    @Test
+    void should_KeepTheNameOfTheStoredConnectionAcrossVersions() {
+        assertThat(storeId(IDENTITY + "/o/" + ORGANIZATION, APP_URL)).isEqualTo("1f68bfbcc24089b6e9fbb469550fddd2");
+        // What a connector before 0.10 named it: the same digest of Identity's address and the application's.
+        assertThat(formerStoreId(IDENTITY + "/o/" + ORGANIZATION, APP_URL)).isEqualTo("c196d75f6d18da1c5b799ea51c59c3e6");
+        assertThat(formerStoreId(IDENTITY + "/o/" + ORGANIZATION + "/", APP_URL + "/"))
+            .isEqualTo("c196d75f6d18da1c5b799ea51c59c3e6");
+    }
+
+    /** An earlier connector named the connection after Identity's address, which is why it did not survive a new one. */
+    @Test
+    void should_NameTheFormerStoredConnectionAfterIdentitysAddress() {
+        String former = formerStoreId(IDENTITY + "/o/" + ORGANIZATION, APP_URL);
+
+        assertThat(former).matches("[0-9a-f]{32}").isNotEqualTo(storeId(IDENTITY + "/o/" + ORGANIZATION, APP_URL));
+        assertThat(formerStoreId("https://identity.internal:8443/o/" + ORGANIZATION, APP_URL)).isNotEqualTo(former);
+        assertThat(formerStoreId("http://localhost:8080/o/" + ORGANIZATION, APP_URL)).isNotEqualTo(former);
+        assertThat(formerStoreId(IDENTITY + "/o/" + ANOTHER_ORGANIZATION, APP_URL)).isNotEqualTo(former);
+        assertThat(formerStoreId(IDENTITY + "/o/" + ORGANIZATION, "https://agenda.velode.io")).isNotEqualTo(former);
+    }
+
+    /**
+     * An application upgraded from an earlier connector starts with the address it already uses and finds its
+     * connection: the store in its database copies the row named after that address to the row named after the
+     * organization, and not the other way round.
+     */
+    @Test
+    void should_FindTheConnectionOfAnEarlierConnector_when_TheApplicationKeepsItInItsDatabase() {
+        String url = "http://localhost:1/o/" + ORGANIZATION;
+        // Approved and not due for a new key, so the application has nothing to ask Identity while it starts.
+        String connection = new Connection("K".repeat(43), null, "lista", Instant.now()).encode();
+        ConnectionStoreTest.Table table = new ConnectionStoreTest.Table();
+        table.rows.put(formerStoreId(url, APP_URL), connection);
+
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(VelodeIdentityAutoConfiguration.class))
+            .withBean(JdbcTemplate.class, () -> table)
+            .withPropertyValues("velode.identity.url=" + url, "velode.identity.app-url=" + APP_URL)
+            .run(context -> {
+                assertThat(context).hasNotFailed();
+                assertThat(context.getBean(ConnectionStore.class)).isInstanceOf(ConnectionStore.Jdbc.class);
+                assertThat(context.getBean(ConnectionStore.class).load()).contains(connection);
+            });
+
+        assertThat(table.rows).containsOnly(
+            Map.entry(formerStoreId(url, APP_URL), connection), Map.entry(storeId(url, APP_URL), connection));
+        assertThat(table.copies).isOne();
+    }
+
+    /** The application sets where a sign-out leaves the browser, and the connector's sign-out address goes there. */
+    @Test
+    void should_LeaveSignedOutUsersAtTheConfiguredPage() {
+        new WebApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(VelodeIdentityAutoConfiguration.class))
+            .withBean(ConnectionStore.class, UnusedStore::new)
+            .withPropertyValues(
+                "velode.identity.url=http://localhost:1/o/" + ORGANIZATION,
+                "velode.identity.app-url=" + APP_URL,
+                "velode.identity.signed-out-page=/signed-out")
+            .run(context -> {
+                assertThat(context).hasNotFailed();
+                assertThat(context.getBean(VelodeIdentityProperties.class).signedOutPage()).isEqualTo("/signed-out");
+                MockHttpServletRequest signOut = new MockHttpServletRequest("POST", "/velode-identity/logout");
+                signOut.addHeader("Origin", APP_URL);
+                MockHttpServletResponse signedOut = new MockHttpServletResponse();
+
+                context.getBean(VelodeIdentityFilter.class).doFilter(signOut, signedOut, new MockFilterChain());
+
+                assertThat(signedOut.getStatus()).isEqualTo(303);
+                assertThat(signedOut.getHeader("Location")).isEqualTo("/signed-out");
+            });
+    }
+
+    @Test
+    void should_LeaveSignedOutUsersAtHome_when_NoPageIsConfigured() {
+        new WebApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(VelodeIdentityAutoConfiguration.class))
+            .withBean(ConnectionStore.class, UnusedStore::new)
+            .withPropertyValues(
+                "velode.identity.url=http://localhost:1/o/" + ORGANIZATION,
+                "velode.identity.app-url=" + APP_URL)
+            .run(context -> {
+                assertThat(context).hasNotFailed();
+                assertThat(context.getBean(VelodeIdentityProperties.class).signedOutPage()).isEqualTo("/");
+                MockHttpServletRequest signOut = new MockHttpServletRequest("POST", "/velode-identity/logout");
+                signOut.addHeader("Origin", APP_URL);
+                MockHttpServletResponse signedOut = new MockHttpServletResponse();
+
+                context.getBean(VelodeIdentityFilter.class).doFilter(signOut, signedOut, new MockFilterChain());
+
+                assertThat(signedOut.getStatus()).isEqualTo(303);
+                assertThat(signedOut.getHeader("Location")).isEqualTo("/");
+            });
+    }
+
+    private static String storeId(String url, String appUrl) {
+        return VelodeIdentityAutoConfiguration.storeId(properties(url, appUrl));
+    }
+
+    private static String formerStoreId(String url, String appUrl) {
+        return VelodeIdentityAutoConfiguration.formerStoreId(properties(url, appUrl));
+    }
+
+    private static VelodeIdentityProperties properties(String url, String appUrl) {
+        return new VelodeIdentityProperties(url, appUrl, null, null, null, null, null, null, null);
+    }
+
+    /** A store nothing is kept in: the application of these tests never connects. */
+    private static final class UnusedStore implements ConnectionStore {
+
+        @Override
+        public Optional<String> load() {
+            return Optional.empty();
+        }
+
+        @Override
+        public boolean create(String value) {
+            return false;
+        }
+
+        @Override
+        public boolean compareAndSet(String expected, String updated) {
+            return false;
+        }
+    }
+}

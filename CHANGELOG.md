@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade Notes
+
+- Sign-in through Identity's own page is gone: the browser is never sent to Identity. An application that linked to
+  `/velode-identity/login` shows [its own sign-in page](docs/advanced-usage.md#your-own-sign-in-page) instead.
+  `/velode-identity/login` and `/velode-identity/callback` are no longer served, and `VelodeIdentity.loginUrl`,
+  `VelodeIdentity.exchange` and `LoginStep.Next.HOSTED_LOGIN` are removed.
+- Signing out no longer passes by Identity. `POST /velode-identity/logout` ends the session at Identity and answers
+  `303` to `velode.identity.signed-out-page` (default `/`); `VelodeIdentity.signOut` returns nothing. The page set
+  for the application in the Identity panel is no longer used.
+- The stored connection is no longer named after Identity's address, so `velode.identity.url` can change, to a
+  private address for example, without connecting again. Start this version once with the address the application
+  already uses: it copies the connection it finds under the earlier name. Changing the address in the same deploy
+  as the upgrade loses the connection and takes a new invitation. Replicas on the earlier version keep working
+  during the upgrade; do not leave them running across a key rotation.
+- `VelodeIdentity`'s sign-in steps take a `Browser` (address and user agent) where they took the address:
+  `Browser.of(request)`. `startAuthenticatorSetup` and `disableAuthenticator` read it from the request they are
+  given. `submitAuthenticatorCode` also takes the Turnstile token, null unless Identity asked for one.
+  `LoginOptions` has `secondFactorTurnstileAction` and no constructor without providers.
+- Against an Identity that still finishes some sign-ins on its own page, an account whose only second factor is a
+  security key cannot sign in from the application (`LOGIN_FAILED`) until that Identity offers the security-key
+  steps.
+
+### Added
+
+- `velode.identity.signed-out-page`, the path of the application a sign-out leaves the browser at.
+- The browser's user agent travels to Identity with its address, so Identity's audit trail describes the user's
+  browser instead of the application's server.
+- `POST /velode-identity/flow/totp` accepts `turnstileToken`, which Identity asks for after some wrong codes
+  (`TURNSTILE_REJECTED`); `GET /velode-identity/flow/options` names its action in `secondFactorTurnstileAction`.
+
+### Changed
+
+- The connector needs only `apiUrl` from Identity's address document and no longer sends `callbackPath` when it
+  asks to connect.
+
 ## 0.9.0
 
 ### Upgrade Notes
