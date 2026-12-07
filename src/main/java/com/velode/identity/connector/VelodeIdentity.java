@@ -42,6 +42,8 @@ public class VelodeIdentity {
     static final Pattern PROVIDER = Pattern.compile("[a-z0-9-]{1,32}");
     /** Identity's flow secrets are unpadded base64url; anything else is not one it issued. */
     private static final Pattern FLOW_SECRET = Pattern.compile("[A-Za-z0-9_-]{1,256}");
+    /** The token of a shared sign-in is unpadded base64url of 32 bytes or more; anything shorter is not one. */
+    private static final Pattern SSO_TOKEN = Pattern.compile("[A-Za-z0-9_-]{43,256}");
 
     private final VelodeIdentityProperties properties;
     private final ConnectionManager connections;
@@ -287,7 +289,7 @@ public class VelodeIdentity {
                 keys.add(new SecurityKey(
                     UUID.fromString(String.valueOf(key.get("id"))), String.valueOf(key.get("name")),
                     Instant.parse(String.valueOf(key.get("createdAt"))), instant(key.get("lastUsedAt")),
-                    Boolean.TRUE.equals(key.get("usable"))));
+                    Boolean.parseBoolean(String.valueOf(key.get("usable")))));
             } catch (IllegalArgumentException | DateTimeParseException exception) {
                 return SecurityKeysStep.failed(AccountStep.ACCOUNT_FAILED);
             }
@@ -444,7 +446,7 @@ public class VelodeIdentity {
             .flatMap(response -> {
                 String token = response.text("ssoToken");
                 try {
-                    return token == null || !FLOW_SECRET.matcher(token).matches()
+                    return token == null || !SSO_TOKEN.matcher(token).matches()
                         ? Optional.<SharedSignIn>empty()
                         : Optional.of(new SharedSignIn(token, Instant.parse(String.valueOf(response.text("expiresAt")))));
                 } catch (DateTimeParseException exception) {
@@ -463,7 +465,7 @@ public class VelodeIdentity {
      * @param browser the browser this request serves
      */
     public LoginStep signInWithSharedSignIn(String ssoToken, Browser browser) {
-        if (properties.ssoDomain() == null || ssoToken == null || !FLOW_SECRET.matcher(ssoToken).matches()) {
+        if (properties.ssoDomain() == null || ssoToken == null || !SSO_TOKEN.matcher(ssoToken).matches()) {
             return LoginStep.failed(LoginStep.INVALID_SSO_SESSION);
         }
         return loginStep("/login-flow/sso", null, browser.describe(fields(
@@ -591,8 +593,7 @@ public class VelodeIdentity {
 
     /** What the browser signs: the text of a JSON object, or null for anything else Identity answers there. */
     private static String options(Response response) {
-        String options = response.text("options");
-        return options != null && options.startsWith("{") ? options : null;
+        return response.data().get("options") instanceof String options && options.startsWith("{") ? options : null;
     }
 
     /** The flow Identity started, or the one in progress when it did not name a new one. */
