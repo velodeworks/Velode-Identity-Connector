@@ -26,6 +26,15 @@ public interface ConnectionStore {
         private final String id;
 
         public Jdbc(JdbcTemplate jdbc, String id) {
+            this(jdbc, id, null);
+        }
+
+        /**
+         * @param formerId the row a connector before 0.10 kept this connection in, named after Identity's address.
+         *     Its connection is copied once, so that the application stays connected when that address changes, and
+         *     the row is left for replicas that still run the earlier connector.
+         */
+        public Jdbc(JdbcTemplate jdbc, String id, String formerId) {
             this.jdbc = jdbc;
             this.id = id;
             jdbc.execute("""
@@ -34,6 +43,16 @@ public interface ConnectionStore {
                     connection VARCHAR(512) NOT NULL
                 )
                 """);
+            if (formerId != null && !formerId.equals(id) && load().isEmpty()) {
+                try {
+                    jdbc.update("""
+                        INSERT INTO velode_identity_connection (id, connection)
+                        SELECT ?, connection FROM velode_identity_connection WHERE id = ?
+                        """, id, formerId);
+                } catch (DuplicateKeyException exception) {
+                    // Another replica copied it first.
+                }
+            }
         }
 
         @Override

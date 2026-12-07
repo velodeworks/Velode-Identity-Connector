@@ -7,8 +7,6 @@ import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import java.net.URI;
 import java.net.URISyntaxException;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.LinkedHashMap;
@@ -26,8 +24,9 @@ import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
 /**
- * What a connected application asks Identity: where to send a user to sign in and who a session belongs to.
- * Identity only says who the user is and that they may enter this application; the application decides the rest.
+ * What a connected application asks Identity: each step of a sign-in on its own pages and who a session belongs to.
+ * The user's browser never visits Identity. Identity only says who the user is and that they may enter this
+ * application; the application decides the rest.
  * Every method that asks Identity throws {@link IdentityUnavailableException} when Identity cannot be reached.
  */
 public class VelodeIdentity {
@@ -35,7 +34,6 @@ public class VelodeIdentity {
     /** Cookie in which the connector's web endpoints keep the user's application session token. */
     public static final String SESSION_COOKIE = "velode_identity_session_token";
 
-    static final String CALLBACK_PATH = "/velode-identity/callback";
     /** Where a provider sends the browser back after a sign-in started on this application's own page. */
     static final String OAUTH_CALLBACK_PATH = "/velode-identity/oauth/callback";
 
@@ -77,25 +75,6 @@ public class VelodeIdentity {
     }
 
     /**
-     * Identity's sign-in page; it returns the user to this application's callback with a one-time code. Identity
-     * says where that page is the first time it is needed.
-     */
-    public Optional<String> loginUrl(String state) {
-        return connections.connected().map(connection -> client.loginUrl()
-            + "?appSlug=" + encode(connection.appSlug())
-            + "&returnTo=" + encode(properties.appUrl() + CALLBACK_PATH)
-            + "&state=" + encode(state));
-    }
-
-    /** Trades the one-time code Identity appended to the callback for the user's session. */
-    public Optional<IdentitySession> exchange(String code) {
-        Optional<IdentitySession> session = call("/session/exchange", "code", code).flatMap(VelodeIdentity::session);
-        // Identity has just said whose session this is, so the page the user lands on does not ask again.
-        session.ifPresent(issued -> verified.confirm(VerifiedSessions.key(issued.token()), issued.user()));
-        return session;
-    }
-
-    /**
      * The user a session token belongs to, while it is valid and the user may still enter this application.
      * What Identity says is trusted for {@code velode.identity.verification-cache} (five seconds unless
      * configured), so a user who signs out elsewhere or loses access is refused within that time, and so is a
@@ -133,18 +112,14 @@ public class VelodeIdentity {
 
     /**
      * Ends the user's session in this application: Identity stops accepting the token at once, here and in every
-     * replica. Returns where to send the browser so that Identity also ends its own sign-in to the organization,
-     * after which the user is asked to sign in again; empty when the browser has nowhere else to go.
+     * replica. The browser goes nowhere else.
      */
-    public Optional<String> signOut(String token) {
+    public void signOut(String token) {
         if (token == null || token.isBlank()) {
-            return Optional.empty();
+            return;
         }
         forget(token);
-        return send("/session/revoke", Map.of("token", token))
-            .filter(response -> response.status() == 200)
-            .map(response -> response.text("signOutUrl"))
-            .filter(client::onIdentityHost);
+        send("/session/revoke", Map.of("token", token));
     }
 
     /** Asks Identity, or waits for the answer when another request is already asking about the same session. */
@@ -230,11 +205,9 @@ public class VelodeIdentity {
      * Starts setting up an authenticator app for the signed-in user. Identity mails the user a code that
      * {@link #confirmAuthenticator} needs with a code of the new authenticator; keep the setup server-side, such as
      * in an HttpOnly cookie, and show its QR code or key.
-     *
-     * @param clientAddress IP address of the browser this request serves
      */
-    public AccountStep startAuthenticatorSetup(HttpServletRequest request, String clientAddress) {
-        return accountStep("/account/authenticator/setup", request, fields("clientAddress", clientAddress));
+    public AccountStep startAuthenticatorSetup(HttpServletRequest request) {
+        return accountStep("/account/authenticator/setup", request, fields());
     }
 
     /** Mails a fresh confirmation code for a started setup; Identity applies a sign-in code's resend limits. */
@@ -252,8 +225,8 @@ public class VelodeIdentity {
     }
 
     /** Turns the authenticator off with a code it shows; wrong codes count towards the sign-in lockouts. */
-    public AccountStep disableAuthenticator(HttpServletRequest request, String code, String clientAddress) {
-        return accountStep("/account/authenticator/disable", request, fields("code", code, "clientAddress", clientAddress));
+    public AccountStep disableAuthenticator(HttpServletRequest request, String code) {
+        return accountStep("/account/authenticator/disable", request, fields("code", code));
     }
 
     private AccountStep accountStep(String path, HttpServletRequest request, Map<String, String> fields) {
@@ -262,6 +235,7 @@ public class VelodeIdentity {
             return AccountStep.failed(AccountStep.SIGNED_OUT);
         }
         fields.put("token", token.get());
+        Browser.of(request).describe(fields);
         Optional<Response> sent = send(path, fields);
         if (sent.isEmpty()) {
             return AccountStep.failed(LoginStep.NOT_CONNECTED);
@@ -305,6 +279,7 @@ public class VelodeIdentity {
     public Optional<LoginOptions> loginOptions() {
         return send("/login-flow/options", Map.of()).filter(response -> response.status() == 200)
             .map(response -> new LoginOptions(response.text("turnstileSiteKey"), response.text("turnstileAction"),
+                response.text("secondFactorTurnstileAction"),
                 // An older Identity names no providers; a name that is not a registration id is not one it uses.
                 response.texts("providers").stream().filter(name -> PROVIDER.matcher(name).matches()).toList()));
     }
@@ -320,16 +295,16 @@ public class VelodeIdentity {
      * own page does, or names an authorization address that is not HTTPS.
      *
      * @param provider the provider's registration id, as {@link LoginOptions#providers()} names it
-     * @param clientAddress IP address of the browser this request serves
+     * @param browser the browser this request serves
      * @param turnstileToken token solved on this page when {@link #loginOptions()} names a site key, otherwise null
      */
-    public OAuthStart startOAuthLogin(String provider, String clientAddress, String turnstileToken) {
+    public OAuthStart startOAuthLogin(String provider, Browser browser, String turnstileToken) {
         if (provider == null || !PROVIDER.matcher(provider).matches()) {
             return OAuthStart.failed("VALIDATION_ERROR");
         }
-        Optional<Response> sent = send("/login-flow/oauth-start", fields(
+        Optional<Response> sent = send("/login-flow/oauth-start", browser.describe(fields(
             "provider", provider, "redirectUri", properties.appUrl() + OAUTH_CALLBACK_PATH,
-            "clientAddress", clientAddress, "turnstileToken", turnstileToken));
+            "turnstileToken", turnstileToken)));
         if (sent.isEmpty()) {
             return OAuthStart.failed(LoginStep.NOT_CONNECTED);
         }
@@ -351,8 +326,8 @@ public class VelodeIdentity {
     /**
      * Finishes a provider sign-in with what the provider appended to the callback address; Identity trades the code
      * with the provider itself. Answers {@code TOTP} when the account has an authenticator, continued with
-     * {@link #submitAuthenticatorCode} and the same flow, {@code HOSTED_LOGIN} when it finishes on Identity's own
-     * page, otherwise {@code DONE}. A flow is used once, whatever Identity answers. Fails with Identity's error code,
+     * {@link #submitAuthenticatorCode} and the same flow, otherwise {@code DONE}. A flow is used once, whatever
+     * Identity answers. Fails with Identity's error code,
      * such as {@code NO_FLOW}, {@code OAUTH_CANCELLED}, {@code OAUTH_FAILED}, {@code UNKNOWN_EMAIL},
      * {@code UNVERIFIED_EMAIL}, {@code AMBIGUOUS_EMAIL}, {@code ACCESS_DENIED}, {@code LOCKED} or
      * {@code RATE_LIMITED}.
@@ -362,16 +337,16 @@ public class VelodeIdentity {
      * @param code the callback's {@code code} parameter, absent when the user cancelled
      * @param error the callback's {@code error} parameter, present when the user cancelled or the provider refused
      * @param issuer the callback's {@code iss} parameter, when the provider sends one
-     * @param clientAddress IP address of the browser this request serves
+     * @param browser the browser this request serves
      */
     public LoginStep completeOAuthLogin(
-        LoginFlow flow, String state, String code, String error, String issuer, String clientAddress
+        LoginFlow flow, String state, String code, String error, String issuer, Browser browser
     ) {
         if (flow == null) {
             return LoginStep.failed("NO_FLOW");
         }
-        return loginStep("/login-flow/oauth-callback", flow, fields(
-            "state", state, "code", code, "error", error, "iss", issuer, "clientAddress", clientAddress));
+        return loginStep("/login-flow/oauth-callback", flow, browser.describe(fields(
+            "state", state, "code", code, "error", error, "iss", issuer)));
     }
 
     /** The provider's page receives the user's sign-in, so it is only followed over HTTPS. */
@@ -392,28 +367,34 @@ public class VelodeIdentity {
      * Starts email sign-in on this application's own page. Identity answers {@code EMAIL_CODE} whether or not the
      * address has an account, and emails a code only when it may sign in.
      *
-     * @param clientAddress IP address of the browser this request serves
+     * @param browser the browser this request serves
      * @param turnstileToken token solved on this page when {@link #loginOptions()} names a site key, otherwise null
      */
-    public LoginStep startLogin(String email, String clientAddress, String turnstileToken) {
-        return loginStep("/login-flow/start", null, fields(
-            "email", email, "clientAddress", clientAddress, "turnstileToken", turnstileToken));
+    public LoginStep startLogin(String email, Browser browser, String turnstileToken) {
+        return loginStep("/login-flow/start", null, browser.describe(fields(
+            "email", email, "turnstileToken", turnstileToken)));
     }
 
     /** Emails a fresh code for a started flow; Identity applies its cooldown and resend limit. */
-    public LoginStep resendLoginCode(LoginFlow flow, String clientAddress, String turnstileToken) {
-        return loginStep("/login-flow/resend", flow, fields(
-            "clientAddress", clientAddress, "turnstileToken", turnstileToken));
+    public LoginStep resendLoginCode(LoginFlow flow, Browser browser, String turnstileToken) {
+        return loginStep("/login-flow/resend", flow, browser.describe(fields("turnstileToken", turnstileToken)));
     }
 
     /** Submits the emailed code; answers {@code TOTP} when the account has a second factor, otherwise {@code DONE}. */
-    public LoginStep submitLoginCode(LoginFlow flow, String code, String clientAddress) {
-        return loginStep("/login-flow/email-code", flow, fields("code", code, "clientAddress", clientAddress));
+    public LoginStep submitLoginCode(LoginFlow flow, String code, Browser browser) {
+        return loginStep("/login-flow/email-code", flow, browser.describe(fields("code", code)));
     }
 
-    /** Submits the authenticator code of an account with a second factor. */
-    public LoginStep submitAuthenticatorCode(LoginFlow flow, String code, String clientAddress) {
-        return loginStep("/login-flow/totp", flow, fields("code", code, "clientAddress", clientAddress));
+    /**
+     * Submits the authenticator code of an account with a second factor. After some wrong codes Identity answers
+     * {@code TURNSTILE_REJECTED} until the code comes with a token solved on this page for
+     * {@link LoginOptions#secondFactorTurnstileAction()}.
+     *
+     * @param turnstileToken that token, or null while Identity has not asked for one
+     */
+    public LoginStep submitAuthenticatorCode(LoginFlow flow, String code, Browser browser, String turnstileToken) {
+        return loginStep("/login-flow/totp", flow, browser.describe(fields(
+            "code", code, "turnstileToken", turnstileToken)));
     }
 
     private LoginStep loginStep(String path, LoginFlow flow, Map<String, String> fields) {
@@ -434,7 +415,6 @@ public class VelodeIdentity {
                 .map(next -> new LoginStep(LoginStep.Next.EMAIL_CODE, next, null, null));
             case "TOTP" -> Optional.ofNullable(flow).map(next -> new LoginStep(LoginStep.Next.TOTP, next, null, null));
             case "DONE" -> session(response).map(this::confirmed);
-            case "HOSTED_LOGIN" -> Optional.of(new LoginStep(LoginStep.Next.HOSTED_LOGIN, null, null, null));
             default -> Optional.empty();
         };
         return step.orElseGet(() -> LoginStep.failed(LoginStep.LOGIN_FAILED));
@@ -526,8 +506,40 @@ public class VelodeIdentity {
         }
     }
 
-    private static String encode(String value) {
-        return URLEncoder.encode(value, StandardCharsets.UTF_8);
+    /**
+     * The browser a request serves, as Identity counts and records it: its limits and lockouts follow the address,
+     * and its audit trail names both.
+     *
+     * @param address IP address of the browser
+     * @param userAgent what the browser calls itself, or null
+     */
+    public record Browser(String address, String userAgent) {
+
+        private static final int MAX_USER_AGENT_LENGTH = 512;
+
+        public Browser {
+            if (userAgent != null && userAgent.length() > MAX_USER_AGENT_LENGTH) {
+                userAgent = userAgent.substring(0, MAX_USER_AGENT_LENGTH);
+            }
+        }
+
+        /**
+         * The browser behind a request. Behind a proxy the address is the browser's only when the application
+         * takes it from the proxy's headers, as {@code server.forward-headers-strategy} makes it do.
+         */
+        public static Browser of(HttpServletRequest request) {
+            return new Browser(request.getRemoteAddr(), request.getHeader("User-Agent"));
+        }
+
+        private Map<String, String> describe(Map<String, String> fields) {
+            if (address != null) {
+                fields.put("clientAddress", address);
+            }
+            if (userAgent != null && !userAgent.isBlank()) {
+                fields.put("userAgent", userAgent);
+            }
+            return fields;
+        }
     }
 
     /**
@@ -542,20 +554,20 @@ public class VelodeIdentity {
     /**
      * What this application's own sign-in page renders before starting a sign-in.
      *
-     * @param turnstileSiteKey Cloudflare Turnstile site key the start requires, or null when it requires none
-     * @param turnstileAction action the Turnstile widget must declare, or null
+     * @param turnstileSiteKey Cloudflare Turnstile site key of the organization, or null when no step asks for it
+     * @param turnstileAction action the widget must declare for a token that starts a sign-in, or null when
+     *     starting one requires none
+     * @param secondFactorTurnstileAction action the widget must declare for the token Identity asks for after some
+     *     wrong second-factor codes, or null when it never asks
      * @param providers registration ids of the providers, such as {@code google}, the page may offer through
      *     {@link VelodeIdentity#startOAuthLogin}; empty when there are none or Identity does not offer them
      */
-    public record LoginOptions(String turnstileSiteKey, String turnstileAction, List<String> providers) {
+    public record LoginOptions(
+        String turnstileSiteKey, String turnstileAction, String secondFactorTurnstileAction, List<String> providers
+    ) {
 
         public LoginOptions {
             providers = providers == null ? List.of() : List.copyOf(providers);
-        }
-
-        /** Options without providers, as an Identity before provider sign-in on an application's own page gives. */
-        public LoginOptions(String turnstileSiteKey, String turnstileAction) {
-            this(turnstileSiteKey, turnstileAction, List.of());
         }
     }
 
@@ -624,12 +636,7 @@ public class VelodeIdentity {
         public enum Next {
             EMAIL_CODE,
             TOTP,
-            DONE,
-            /**
-             * The account finishes signing in on Identity's own page, as one whose only second factor is a
-             * security key does. Send the browser to {@code /velode-identity/login}.
-             */
-            HOSTED_LOGIN
+            DONE
         }
     }
 

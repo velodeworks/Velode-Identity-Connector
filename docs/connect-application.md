@@ -47,7 +47,8 @@ makes by itself, and it is no longer needed once the application is connected. U
 example by setting the environment variable `VELODE_IDENTITY_INVITATION` instead.
 Both addresses must use `https`, because the connection key and users' session tokens travel to them; the
 connector refuses to start otherwise. Plain `http` is accepted only for `localhost`, `127.0.0.1` and `[::1]`,
-for local development.
+for local development. Only the application's server calls `velode.identity.url`, never a browser, so it may be
+an address that only that server reaches.
 Use the application's existing `JdbcTemplate` bean and database: the connector creates
 `velode_identity_connection` there, so its account needs permission to create that table.
 All replicas must share this storage. For another storage option, see [connection storage](advanced-usage.md#connection-storage).
@@ -82,11 +83,22 @@ connected application does not need one.
 
 ## 6. Sign In And Read The User
 
-Add a sign-in link to the application:
+Users sign in on a page of the application; the connector serves its steps and is the only thing that talks to
+Identity. The smallest page asks for the email and then for the code Identity mails:
 
-```html
-<a href="/velode-identity/login?returnTo=/">Sign in</a>
+```js
+async function step(name, body) {
+  const response = await fetch(`/velode-identity/flow/${name}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+  });
+  return response.json(); // {"next": ...} or {"error": ...}
+}
+await step("start", { email });                // {"next":"EMAIL_CODE"}
+const { next } = await step("code", { code }); // DONE is signed in; TOTP asks for the authenticator code
 ```
+
+Serve it at `/login`, or name its path in `velode.identity.login-page`.
+[Your own sign-in page](advanced-usage.md#your-own-sign-in-page) covers every step, provider buttons and Turnstile.
 
 Constructor-inject `com.velode.identity.connector.VelodeIdentity` into a Spring MVC controller.
 For example, this handler returns the verified user or `401`:
@@ -107,9 +119,9 @@ Use `userId` to own application data and keep roles and permissions in the app.
 When Identity cannot be reached, `currentUser` throws `IdentityUnavailableException`; answer `503` so the user can
 try again, rather than treating them as signed out.
 
-Test the sign-in link over HTTPS, then request `/me` in the same browser.
-The connector handles the callback and keeps the session in an `HttpOnly`, `Secure` cookie.
-Before approval, sign-in returns `503`.
+Test the sign-in page over HTTPS, then request `/me` in the same browser.
+The connector keeps the session in an `HttpOnly`, `Secure` cookie.
+Before approval, the sign-in steps answer `503`.
 
 To sign out, post a form to `/velode-identity/logout`:
 
@@ -120,14 +132,13 @@ To sign out, post a form to `/velode-identity/logout`:
 ```
 
 It ends the session everywhere: Identity stops accepting the token at once, the app's cookie is cleared and the
-browser passes by Identity, which ends the user's sign-in to the organization and returns them to the application
-(its home, or the page set for it in the Identity panel). The next sign-in asks for credentials again. If
-Identity cannot be reached the user is still signed out of the app. A link to that address answers `405`, and a
+browser goes to the application's home, or to the path set in `velode.identity.signed-out-page`. The next sign-in
+asks for credentials again. If Identity cannot be reached the user is still signed out of the app. A link to that address answers `405`, and a
 form posted by another site is refused with `403`, so other sites cannot sign users out. If the app keeps
 Spring Security's CSRF protection on, send its CSRF token with the form or exclude `/velode-identity/logout`;
 see the [security guide](security.md#what-the-application-must-do).
 
-For a custom email sign-in page, see [Your own sign-in page](advanced-usage.md#your-own-sign-in-page). To let users
+To let users
 turn on an authenticator app from the application's settings, see
 [Two-step verification in your settings](advanced-usage.md#two-step-verification-in-your-settings).
 Before going to production, review the [security guide](security.md) and its checklist.

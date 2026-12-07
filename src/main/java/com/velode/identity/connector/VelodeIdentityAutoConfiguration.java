@@ -52,11 +52,22 @@ public class VelodeIdentityAutoConfiguration {
         return new VelodeIdentity(properties, connections, client);
     }
 
-    /** Separates the connections of applications or organizations that share one database. */
-    private static String storeId(VelodeIdentityProperties properties) {
+    /**
+     * Separates the connections of applications or organizations that share one database. It names the
+     * organization and this application, not where Identity is reached, so the connection survives a new address.
+     */
+    static String storeId(VelodeIdentityProperties properties) {
+        return digest("v2\n" + properties.organizationId() + "\n" + properties.appUrl());
+    }
+
+    /** The row of a connector before 0.10, which named Identity's address. */
+    static String formerStoreId(VelodeIdentityProperties properties) {
+        return digest(properties.url() + "\n" + properties.appUrl());
+    }
+
+    private static String digest(String value) {
         try {
-            byte[] digest = MessageDigest.getInstance("SHA-256")
-                .digest((properties.url() + "\n" + properties.appUrl()).getBytes(StandardCharsets.UTF_8));
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(digest, 0, 16);
         } catch (NoSuchAlgorithmException exception) {
             throw new IllegalStateException("SHA-256 is not available", exception);
@@ -71,7 +82,7 @@ public class VelodeIdentityAutoConfiguration {
         @ConditionalOnBean(JdbcTemplate.class)
         @ConditionalOnMissingBean(ConnectionStore.class)
         ConnectionStore velodeIdentityJdbcConnectionStore(JdbcTemplate jdbcTemplate, VelodeIdentityProperties properties) {
-            return new ConnectionStore.Jdbc(jdbcTemplate, storeId(properties));
+            return new ConnectionStore.Jdbc(jdbcTemplate, storeId(properties), formerStoreId(properties));
         }
     }
 
@@ -81,7 +92,8 @@ public class VelodeIdentityAutoConfiguration {
 
         @Bean
         VelodeIdentityFilter velodeIdentityFilter(VelodeIdentity identity, VelodeIdentityProperties properties) {
-            return new VelodeIdentityFilter(identity, properties.appOrigin(), properties.loginPage(), new SecureRandom());
+            return new VelodeIdentityFilter(
+                identity, properties.appOrigin(), properties.loginPage(), properties.signedOutPage());
         }
     }
 }

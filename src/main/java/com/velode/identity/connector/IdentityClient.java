@@ -33,7 +33,7 @@ class IdentityClient {
 
     private final String organizationUrl;
     /** Read from Identity once and kept: a process that must read it again is restarted. */
-    private volatile Addresses addresses;
+    private volatile String apiUrl;
     // A redirect could carry the connection key to another host, so Identity's answer is taken as it is.
     private final HttpClient http = HttpClient.newBuilder()
         .connectTimeout(TIMEOUT)
@@ -45,14 +45,9 @@ class IdentityClient {
         this.organizationUrl = organizationUrl;
     }
 
-    /** Identity's sign-in page for the organization, to which a browser is sent. */
-    String loginUrl() {
-        return addresses().loginUrl();
-    }
-
     /** Returns the HTTP status with the {@code data} object of a success or the fields of an error. */
     Response post(String path, String key, Map<String, String> body) {
-        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(addresses().apiUrl() + path))
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(apiUrl() + path))
             .timeout(TIMEOUT)
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(json(body)));
@@ -63,12 +58,12 @@ class IdentityClient {
     }
 
     /**
-     * Where Identity says the organization is reached. Identity tells; the connector deduces nothing from the
-     * address it was given. Both addresses must be on the host of that address, since session tokens and the
-     * connection key travel to them.
+     * Where Identity says the organization's calls go. Identity tells; the connector deduces nothing from the
+     * address it was given. It must be on the host of that address, since session tokens and the connection key
+     * travel there.
      */
-    private Addresses addresses() {
-        Addresses known = addresses;
+    private String apiUrl() {
+        String known = apiUrl;
         if (known != null) {
             return known;
         }
@@ -77,33 +72,27 @@ class IdentityClient {
             .header("Accept", "application/json")
             .GET()
             .build());
-        String loginUrl = response.text("loginUrl");
-        String apiUrl = response.text("apiUrl");
+        String told = response.text("apiUrl");
         String organizationId = organizationUrl.substring(
             organizationUrl.lastIndexOf(ORGANIZATION_SEGMENT) + ORGANIZATION_SEGMENT.length());
         if (response.status() != 200 || !organizationId.equalsIgnoreCase(response.text("organizationId"))
-            || !onOrganizationHost(loginUrl) || !onOrganizationHost(apiUrl)) {
+            || !onIdentityHost(told)) {
             throw new IdentityUnavailableException("Velode Identity did not say where the organization at "
                 + organizationUrl + " is reached; check velode.identity.url and that Identity is up to date", null);
         }
-        known = new Addresses(loginUrl, apiUrl);
-        addresses = known;
-        return known;
+        apiUrl = told;
+        return told;
     }
 
-    private boolean onOrganizationHost(String candidate) {
-        return onIdentityHost(candidate) && URI.create(candidate).getRawQuery() == null;
-    }
-
-    /** Whether an address Identity names for the browser is on the host this application was given. */
-    boolean onIdentityHost(String candidate) {
+    /** Whether the address Identity names is on the host this application was given. */
+    private boolean onIdentityHost(String candidate) {
         if (candidate == null) {
             return false;
         }
         try {
             URI given = URI.create(organizationUrl);
             URI told = URI.create(candidate);
-            return told.getRawUserInfo() == null && told.getRawFragment() == null
+            return told.getRawUserInfo() == null && told.getRawFragment() == null && told.getRawQuery() == null
                 && given.getScheme().equalsIgnoreCase(told.getScheme())
                 && given.getHost().equalsIgnoreCase(told.getHost())
                 && given.getPort() == told.getPort();
@@ -182,9 +171,6 @@ class IdentityClient {
             }
         }
         return escaped.toString();
-    }
-
-    private record Addresses(String loginUrl, String apiUrl) {
     }
 
     record Response(int status, Map<String, Object> data) {
