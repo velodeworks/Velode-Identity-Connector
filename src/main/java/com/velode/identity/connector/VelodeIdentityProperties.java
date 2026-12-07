@@ -45,9 +45,7 @@ public record VelodeIdentityProperties(
     private static final String DEFAULT_SIGNED_OUT_PAGE = "/";
     /** A path of this application only: the connector sends browsers there, adding its own query to the sign-in page. */
     private static final Pattern PAGE = Pattern.compile("/(?!/)[A-Za-z0-9._~!$&'()*+,;=:@%/-]*");
-    /** A domain name of two labels or more whose last one is no number: a cookie cannot be shared under less. */
-    private static final Pattern SSO_DOMAIN =
-        Pattern.compile("(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?");
+    private static final Pattern DOMAIN_LABEL = Pattern.compile("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?");
 
     public VelodeIdentityProperties {
         url = withoutTrailingSlash(url);
@@ -89,7 +87,7 @@ public record VelodeIdentityProperties(
         ssoDomain = ssoDomain == null || ssoDomain.isBlank() ? null : ssoDomain.trim().toLowerCase(Locale.ROOT);
         if (ssoDomain != null) {
             String host = URI.create(appUrl).getHost().toLowerCase(Locale.ROOT);
-            if (ssoDomain.length() > 253 || !SSO_DOMAIN.matcher(ssoDomain).matches()
+            if (!isDomain(ssoDomain)
                 || !(host.equals(ssoDomain) || host.endsWith("." + ssoDomain))) {
                 throw new IllegalStateException("velode.identity.sso-domain must be the host of"
                     + " velode.identity.app-url or a parent domain of it, such as example.com");
@@ -146,5 +144,19 @@ public record VelodeIdentityProperties(
         }
         String trimmed = value.trim();
         return trimmed.endsWith("/") ? trimmed.substring(0, trimmed.length() - 1) : trimmed;
+    }
+
+    /** A domain name of two labels or more whose last one is no number: a cookie cannot be shared under less. */
+    private static boolean isDomain(String domain) {
+        String[] labels = domain.split("\\.", -1);
+        if (domain.length() > 253 || labels.length < 2) {
+            return false;
+        }
+        for (String label : labels) {
+            if (!DOMAIN_LABEL.matcher(label).matches()) {
+                return false;
+            }
+        }
+        return !Character.isDigit(labels[labels.length - 1].charAt(0));
     }
 }

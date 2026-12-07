@@ -161,21 +161,20 @@ class IdentityClient {
     private static String nullsMarked(String json) {
         StringBuilder marked = new StringBuilder(json.length());
         boolean inText = false;
-        for (int index = 0; index < json.length(); index++) {
+        int index = 0;
+        while (index < json.length()) {
             char character = json.charAt(index);
-            if (inText) {
-                marked.append(character);
-                if (character == '\\' && index + 1 < json.length()) {
-                    marked.append(json.charAt(++index));
-                } else if (character == '"') {
-                    inText = false;
-                }
-            } else if (json.startsWith("null", index)) {
+            if (!inText && json.startsWith("null", index)) {
                 marked.append('"').append(JSON_NULL).append('"');
-                index += 3;
+                index += 4;
+            } else if (inText && character == '\\' && index + 1 < json.length()) {
+                marked.append(character).append(json.charAt(index + 1));
+                index += 2;
             } else {
-                inText = character == '"';
+                // A quotation mark opens a text or, not being escaped, closes it.
+                inText = inText != (character == '"');
                 marked.append(character);
+                index++;
             }
         }
         return marked.toString();

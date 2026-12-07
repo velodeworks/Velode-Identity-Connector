@@ -9,7 +9,6 @@ import com.velode.identity.connector.VelodeIdentity.LoginOptions;
 import com.velode.identity.connector.VelodeIdentity.LoginStep;
 import com.velode.identity.connector.VelodeIdentity.OAuthStart;
 import com.velode.identity.connector.VelodeIdentity.SecurityKey;
-import com.velode.identity.connector.VelodeIdentity.SecurityKeysStep;
 import com.velode.identity.connector.VelodeIdentity.SharedSignIn;
 import jakarta.servlet.http.Cookie;
 import java.nio.charset.StandardCharsets;
@@ -2107,7 +2106,7 @@ class VelodeIdentityFilterTest {
             send(sharing, keysRequest("GET", "security-keys", null)),
             send(sharing, new MockHttpServletRequest("GET", SCRIPT_PATH)));
 
-        assertThat(answers).allSatisfy(answer -> {
+        assertThat(answers).isNotEmpty().allSatisfy(answer -> {
             assertThat(answer.getCookie(SSO_COOKIE)).isNull();
             assertThat(answer.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
         });
