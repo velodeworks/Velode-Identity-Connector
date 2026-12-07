@@ -1,6 +1,7 @@
 package com.velode.identity.connector;
 
 import com.velode.identity.connector.ConnectionManager.Connection;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Locale;
 import java.util.Map;
@@ -152,6 +153,44 @@ class VelodeIdentityAutoConfigurationTest {
 
                 assertThat(signedOut.getStatus()).isEqualTo(303);
                 assertThat(signedOut.getHeader("Location")).isEqualTo("/");
+            });
+    }
+
+    /**
+     * A servlet application serves the script for security keys with nothing of its own, even before it connects;
+     * until then a passkey sign-in it starts is refused and keeps no flow.
+     */
+    @Test
+    void should_ServeTheSecurityKeyScript_when_TheApplicationIsNotConnectedYet() {
+        new WebApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(VelodeIdentityAutoConfiguration.class))
+            .withBean(ConnectionStore.class, UnusedStore::new)
+            .withPropertyValues(
+                "velode.identity.url=http://localhost:1/o/" + ORGANIZATION,
+                "velode.identity.app-url=" + APP_URL)
+            .run(context -> {
+                assertThat(context).hasNotFailed();
+                VelodeIdentityFilter filter = context.getBean(VelodeIdentityFilter.class);
+                MockHttpServletResponse script = new MockHttpServletResponse();
+
+                filter.doFilter(new MockHttpServletRequest("GET", "/velode-identity/webauthn.js"), script,
+                    new MockFilterChain());
+
+                assertThat(script.getStatus()).isEqualTo(200);
+                assertThat(script.getContentType()).startsWith("text/javascript");
+                assertThat(script.getContentAsString()).contains("VelodeIdentityKeys");
+
+                MockHttpServletRequest start = new MockHttpServletRequest("POST", "/velode-identity/flow/passkey-options");
+                start.setContentType("application/json");
+                start.setContent("{}".getBytes(StandardCharsets.UTF_8));
+                start.addHeader("Origin", APP_URL);
+                MockHttpServletResponse refused = new MockHttpServletResponse();
+
+                filter.doFilter(start, refused, new MockFilterChain());
+
+                assertThat(refused.getStatus()).isEqualTo(503);
+                assertThat(refused.getContentAsString()).isEqualTo("{\"error\":\"NOT_CONNECTED\"}");
+                assertThat(refused.getCookies()).isEmpty();
             });
     }
 

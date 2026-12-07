@@ -20,6 +20,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -33,10 +34,16 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import net.minidev.json.JSONObject;
+import net.minidev.json.parser.JSONParser;
+import net.minidev.json.parser.ParseException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.mock.web.MockFilterChain;
@@ -66,6 +73,16 @@ class VelodeIdentityTest {
     private static final String MANUAL_KEY = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
     private static final String SECOND_INVITATION = "J".repeat(43);
     private static final String OAUTH_STATE = "S".repeat(43);
+    /** What a browser signs, as the JSON text Identity writes it. */
+    private static final String KEY_OPTIONS = "{\"challenge\":\"Y2hhbGxlbmdl\",\"timeout\":60000,\"rpId\":\"velode.io\","
+        + "\"allowCredentials\":[{\"type\":\"public-key\",\"id\":\"AQID\"}],\"userVerification\":\"preferred\"}";
+    /** What the browser answers, as the JSON text the page sends: the one credential Identity accepts. */
+    private static final String CREDENTIAL = "{\"id\":\"AQID\",\"rawId\":\"AQID\",\"type\":\"public-key\",\"response\":"
+        + "{\"clientDataJSON\":\"e30\",\"authenticatorData\":\"AA\",\"signature\":\"MEUC\"},\"clientExtensionResults\":{}}";
+    /** A credential Identity answers with a session token it then disowns. */
+    private static final String DISOWNED_CREDENTIAL = CREDENTIAL.replace("AQID", "BAUG");
+    /** A credential Identity takes as a second factor only with a solved Turnstile token. */
+    private static final String GUARDED_CREDENTIAL = CREDENTIAL.replace("AQID", "BwgJ");
 
     private final Set<String> invitations = new HashSet<>(Set.of(INVITATION));
     private final Set<String> pendingKeys = new HashSet<>();
@@ -88,6 +105,16 @@ class VelodeIdentityTest {
     private volatile boolean outOfReach;
     /** Whether Identity has the login-flow steps of a provider sign-in, as one before them does not. */
     private volatile boolean providerSignIn;
+    /** Whether Identity has the security-key and passkey steps of a sign-in, as one before them does not. */
+    private volatile boolean keySteps = true;
+    /** What Identity says of passkeys in its options, as JSON; null when it does not say, as one before them. */
+    private volatile String passkeys;
+    /** The data Identity answers the emailed code 66666666 and the provider's {@code second-factor-code} with. */
+    private volatile String secondFactorAnswer;
+    /** The data Identity answers the start of a passkey sign-in with, when it is not the usual one. */
+    private volatile String passkeyStartAnswer;
+    /** What Identity gives the browser to sign, as the text of its {@code options}. */
+    private volatile String keyOptions = KEY_OPTIONS;
     private volatile CountDownLatch verificationArrived;
     private volatile CountDownLatch holdVerification;
     private HttpServer identity;
@@ -207,7 +234,7 @@ class VelodeIdentityTest {
     void should_FailTheSignIn_when_IdentityWouldFinishItOnItsOwnPage() throws Exception {
         providerSignIn = true;
         connect();
-        assertThat(LoginStep.Next.values()).extracting(Enum::name).containsExactly("EMAIL_CODE", "TOTP", "DONE");
+        assertThat(LoginStep.Next.values()).extracting(Enum::name).containsExactly("EMAIL_CODE", "TOTP", "SECURITY_KEY", "PASSKEY", "DONE");
         LoginFlow flow = velodeIdentity.startLogin("user@velode.io", BROWSER, null).flow();
 
         LoginStep step = velodeIdentity.submitLoginCode(flow, "55555555", BROWSER);
@@ -702,7 +729,7 @@ class VelodeIdentityTest {
         assertThat(velodeIdentity.startLogin("user@velode.io", BROWSER, null).error()).isEqualTo(LoginStep.NOT_CONNECTED);
         connect();
 
-        assertThat(velodeIdentity.loginOptions()).contains(new LoginOptions("site-key", "identity_start", null, List.of()));
+        assertThat(velodeIdentity.loginOptions()).contains(new LoginOptions("site-key", "identity_start", null, List.of(), false));
         LoginStep started = velodeIdentity.startLogin("user@velode.io", BROWSER, "solved-token");
         assertThat(started.next()).isEqualTo(LoginStep.Next.EMAIL_CODE);
         assertThat(started.flow()).isEqualTo(new LoginFlow(UUID.fromString(FLOW_ID), FLOW_SECRET));
@@ -866,7 +893,7 @@ class VelodeIdentityTest {
         Cookie flowCookie = flow(filter, "POST", "start", "{\"email\":\"user@velode.io\"}", null)
             .getCookie("velode_identity_flow");
         assertThat(flow(filter, "POST", "code", "{\"code\":\"22222222\"}", flowCookie).getContentAsString())
-            .isEqualTo("{\"next\":\"TOTP\"}");
+            .isEqualTo("{\"next\":\"TOTP\",\"methods\":[\"TOTP\"]}");
         MockHttpServletResponse asked = flow(filter, "POST", "totp", "{\"code\":\"654321\"}", flowCookie);
         assertThat(asked.getStatus()).isEqualTo(400);
         assertThat(asked.getContentAsString()).isEqualTo("{\"error\":\"TURNSTILE_REJECTED\"}");
@@ -891,16 +918,16 @@ class VelodeIdentityTest {
         secondFactorTurnstileAction = "identity_second_factor";
 
         assertThat(velodeIdentity.loginOptions())
-            .contains(new LoginOptions("site-key", "identity_start", "identity_second_factor", List.of()));
+            .contains(new LoginOptions("site-key", "identity_start", "identity_second_factor", List.of(), false));
         assertThat(flow(filter, "GET", "options", null, null).getContentAsString()).isEqualTo(
             "{\"turnstileSiteKey\":\"site-key\",\"turnstileAction\":\"identity_start\","
-                + "\"secondFactorTurnstileAction\":\"identity_second_factor\",\"providers\":[]}");
+                + "\"secondFactorTurnstileAction\":\"identity_second_factor\",\"providers\":[],\"passkeys\":false}");
 
         startTurnstile = false;
         assertThat(velodeIdentity.loginOptions())
-            .contains(new LoginOptions("site-key", null, "identity_second_factor", List.of()));
+            .contains(new LoginOptions("site-key", null, "identity_second_factor", List.of(), false));
         assertThat(flow(filter, "GET", "options", null, null).getContentAsString()).isEqualTo(
-            "{\"turnstileSiteKey\":\"site-key\",\"secondFactorTurnstileAction\":\"identity_second_factor\",\"providers\":[]}");
+            "{\"turnstileSiteKey\":\"site-key\",\"secondFactorTurnstileAction\":\"identity_second_factor\",\"providers\":[],\"passkeys\":false}");
     }
 
     @Test
@@ -922,7 +949,7 @@ class VelodeIdentityTest {
 
         MockHttpServletResponse options = flow(filter, "GET", "options", null, null);
         assertThat(options.getContentAsString())
-            .isEqualTo("{\"turnstileSiteKey\":\"site-key\",\"turnstileAction\":\"identity_start\",\"providers\":[]}");
+            .isEqualTo("{\"turnstileSiteKey\":\"site-key\",\"turnstileAction\":\"identity_start\",\"providers\":[],\"passkeys\":false}");
         MockHttpServletResponse started = flow(filter, "POST", "start", "{\"email\":\"user@velode.io\"}", null);
         assertThat(started.getStatus()).isEqualTo(200);
         assertThat(started.getContentAsString()).isEqualTo("{\"next\":\"EMAIL_CODE\"}");
@@ -1086,7 +1113,7 @@ class VelodeIdentityTest {
         VelodeIdentityFilter filter = filter();
 
         assertThat(flow(filter, "GET", "options", null, null).getContentAsString())
-            .isEqualTo("{\"turnstileSiteKey\":\"site-key\",\"turnstileAction\":\"identity_start\",\"providers\":[\"google\"]}");
+            .isEqualTo("{\"turnstileSiteKey\":\"site-key\",\"turnstileAction\":\"identity_start\",\"providers\":[\"google\"],\"passkeys\":false}");
         MockHttpServletResponse started = flow(filter, "POST", "oauth-start",
             "{\"provider\":\"google\",\"returnTo\":\"/calendar\"}", null);
         assertThat(started.getStatus()).isEqualTo(200);
@@ -1127,6 +1154,593 @@ class VelodeIdentityTest {
         assertThat(refused.getStatus()).isEqualTo(503);
         assertThat(refused.getContentAsString()).isEqualTo("{\"error\":\"IDENTITY_UNAVAILABLE\"}");
         assertThat(refused.getCookie("velode_identity_flow")).isNull();
+    }
+
+    /**
+     * An account with a security key signs in on the application's own page: Identity says which second factors the
+     * account can give, hands out what the browser signs and takes what it signed. The session it issues is confirmed
+     * like any other before the application gets it.
+     */
+    @Test
+    void should_SignInWithASecurityKeyOnTheApplicationsOwnPage_when_IdentityDecidesEveryStep() {
+        LoginFlow flow = new LoginFlow(UUID.fromString(FLOW_ID), FLOW_SECRET);
+        assertThat(velodeIdentity.securityKeyOptions(flow, BROWSER).error()).isEqualTo(LoginStep.NOT_CONNECTED);
+        assertThat(velodeIdentity.submitSecurityKey(flow, CREDENTIAL, BROWSER, null).error())
+            .isEqualTo(LoginStep.NOT_CONNECTED);
+        connect();
+        secondFactorAnswer = "{\"next\":\"SECURITY_KEY\",\"methods\":[\"TOTP\",\"SECURITY_KEY\"]}";
+
+        LoginStep asked = velodeIdentity.submitLoginCode(
+            velodeIdentity.startLogin("user@velode.io", BROWSER, null).flow(), "66666666", BROWSER);
+        assertThat(asked).isEqualTo(
+            new LoginStep(LoginStep.Next.SECURITY_KEY, flow, null, null, List.of("TOTP", "SECURITY_KEY"), null));
+        assertThat(asked.failed()).isFalse();
+
+        // Identity names no second factor with the options, so the one it asks for is the only one of this step.
+        LoginStep offered = velodeIdentity.securityKeyOptions(asked.flow(), BROWSER);
+        assertThat(offered).isEqualTo(
+            new LoginStep(LoginStep.Next.SECURITY_KEY, flow, null, null, List.of("SECURITY_KEY"), KEY_OPTIONS));
+        assertThat(offered.toString()).doesNotContain(FLOW_SECRET);
+        assertThat(sentTo("/login-flow/security-key-options")).isEqualTo(Map.of("appSlug", "lista",
+            "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT, "flowId", FLOW_ID, "flowSecret", FLOW_SECRET));
+
+        assertThat(velodeIdentity.submitSecurityKey(flow, "{}", BROWSER, null).error()).isEqualTo("INVALID_CREDENTIAL");
+        LoginStep done = velodeIdentity.submitSecurityKey(flow, CREDENTIAL, BROWSER, null);
+        assertThat(done.next()).isEqualTo(LoginStep.Next.DONE);
+        assertThat(done.session().token()).isEqualTo("valid-token");
+        assertThat(done.session().user().userId()).hasToString(USER_ID);
+        assertThat(done.session().expiresAt()).isEqualTo(NOW.plus(Duration.ofDays(1)));
+        assertThat(done.flow()).isNull();
+        assertThat(done.methods()).isEmpty();
+        assertThat(done.options()).isNull();
+        // No Turnstile token is sent while the page has none.
+        assertThat(sentTo("/login-flow/security-key")).isEqualTo(Map.of("appSlug", "lista", "credential", CREDENTIAL,
+            "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT, "flowId", FLOW_ID, "flowSecret", FLOW_SECRET));
+        assertThat(paths.getLast()).isEqualTo("/verify");
+        assertThat(requests.getLast()).contains("\"token\":\"valid-token\"");
+
+        LoginStep disowned = velodeIdentity.submitSecurityKey(flow, DISOWNED_CREDENTIAL, BROWSER, null);
+        assertThat(disowned.error()).isEqualTo(LoginStep.LOGIN_FAILED);
+        assertThat(disowned.session()).isNull();
+        assertThat(velodeIdentity.securityKeyOptions(new LoginFlow(flow.id(), "another-secret"), BROWSER).error())
+            .isEqualTo("NO_FLOW");
+        assertThat(velodeIdentity.submitSecurityKey(new LoginFlow(UUID.randomUUID(), FLOW_SECRET), CREDENTIAL, BROWSER, null)
+            .error()).isEqualTo("NO_FLOW");
+    }
+
+    /**
+     * A security key that is not accepted counts as a wrong authenticator code does, so after some of them Identity
+     * asks for the same Turnstile token: the connector sends the one the page solved, and none while it has none.
+     * A passkey sign-in takes no token at all.
+     */
+    @Test
+    void should_SendTheTurnstileTokenWithWhatTheSecurityKeySigned_when_IdentityAsksForOne() throws Exception {
+        connect();
+        passkeys = "true";
+        LoginFlow flow = velodeIdentity.startLogin("user@velode.io", BROWSER, null).flow();
+
+        assertThat(velodeIdentity.submitSecurityKey(flow, GUARDED_CREDENTIAL, BROWSER, null).error())
+            .isEqualTo("TURNSTILE_REJECTED");
+        assertThat(sentTo("/login-flow/security-key")).doesNotContainKey("turnstileToken");
+        LoginStep done = velodeIdentity.submitSecurityKey(flow, GUARDED_CREDENTIAL, BROWSER, "solved-token");
+        assertThat(done.next()).isEqualTo(LoginStep.Next.DONE);
+        assertThat(sentTo("/login-flow/security-key")).isEqualTo(Map.of("appSlug", "lista",
+            "credential", GUARDED_CREDENTIAL, "turnstileToken", "solved-token", "clientAddress", BROWSER_ADDRESS,
+            "userAgent", USER_AGENT, "flowId", FLOW_ID, "flowSecret", FLOW_SECRET));
+
+        VelodeIdentityFilter filter = filter();
+        Cookie flowCookie = flow(filter, "POST", "start", "{\"email\":\"user@velode.io\"}", null)
+            .getCookie("velode_identity_flow");
+        String guarded = "\"credential\":" + quoted(GUARDED_CREDENTIAL);
+        MockHttpServletResponse asked = flow(filter, "POST", "security-key", "{" + guarded + "}", flowCookie);
+        assertThat(asked.getStatus()).isEqualTo(400);
+        assertThat(asked.getContentAsString()).isEqualTo("{\"error\":\"TURNSTILE_REJECTED\"}");
+        assertThat(asked.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(sentTo("/login-flow/security-key")).doesNotContainKey("turnstileToken");
+
+        MockHttpServletResponse solved = flow(filter, "POST", "security-key",
+            "{" + guarded + ",\"turnstileToken\":\"solved-token\"}", flowCookie);
+        assertThat(solved.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
+        assertThat(solved.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
+        assertThat(sentTo("/login-flow/security-key")).containsEntry("turnstileToken", "solved-token");
+
+        Cookie passkeyFlow = flow(filter, "POST", "passkey-options", "{}", null).getCookie("velode_identity_flow");
+        MockHttpServletResponse passkey = flow(filter, "POST", "passkey",
+            "{\"credential\":" + quoted(CREDENTIAL) + ",\"turnstileToken\":\"solved-token\"}", passkeyFlow);
+        assertThat(passkey.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
+        assertThat(sentTo("/login-flow/passkey")).doesNotContainKey("turnstileToken");
+    }
+
+    /**
+     * Identity names the second factors the account can give on the page; only the ones a page can ask for are
+     * taken, in Identity's order. One that names none, as an Identity before security keys on an application's page
+     * does, or names them in no list, offers only the one it asks for. The emailed code and a provider's return read
+     * the answer alike, and the flow in progress goes on.
+     */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "{\"next\":\"TOTP\"}                                               | TOTP         | TOTP",
+        "{\"next\":\"SECURITY_KEY\"}                                       | SECURITY_KEY | SECURITY_KEY",
+        "{\"next\":\"TOTP\",\"methods\":[\"TOTP\"]}                        | TOTP         | TOTP",
+        "{\"next\":\"SECURITY_KEY\",\"methods\":[\"SECURITY_KEY\"]}        | SECURITY_KEY | SECURITY_KEY",
+        "{\"next\":\"TOTP\",\"methods\":[\"TOTP\",\"SECURITY_KEY\"]}       | TOTP         | TOTP,SECURITY_KEY",
+        "{\"next\":\"SECURITY_KEY\",\"methods\":[\"TOTP\",\"SECURITY_KEY\"]} | SECURITY_KEY | TOTP,SECURITY_KEY",
+        "{\"next\":\"SECURITY_KEY\",\"methods\":[\"SECURITY_KEY\",\"TOTP\"]} | SECURITY_KEY | SECURITY_KEY,TOTP",
+        "{\"next\":\"SECURITY_KEY\",\"methods\":[]}                        | SECURITY_KEY | SECURITY_KEY",
+        "{\"next\":\"TOTP\",\"methods\":[\"SMS\",\"TOTP\",\"PASSKEY\",\"SECURITY_KEY\",\"DONE\",\"EMAIL_CODE\"]} | TOTP | TOTP,SECURITY_KEY",
+        "{\"next\":\"SECURITY_KEY\",\"methods\":[\"totp\",\"Security_Key\",\" TOTP\",\"TOTP \",\"SECURITY-KEY\",\"\"]} | SECURITY_KEY | SECURITY_KEY",
+        "{\"next\":\"TOTP\",\"methods\":[\"SMS\",\"WEBAUTHN\"]}             | TOTP         | TOTP",
+        "{\"next\":\"TOTP\",\"methods\":[\"TOTP\",7,true,null,[\"SECURITY_KEY\"],{\"name\":\"SECURITY_KEY\"}]} | TOTP | TOTP",
+        "{\"next\":\"TOTP\",\"methods\":[\"x&error=LOCKED\",\"TOTP,SECURITY_KEY\",\"TOTP\"]} | TOTP | TOTP",
+        "{\"next\":\"SECURITY_KEY\",\"methods\":\"TOTP,SECURITY_KEY\"}     | SECURITY_KEY | SECURITY_KEY",
+        "{\"next\":\"TOTP\",\"methods\":\"SECURITY_KEY\"}                  | TOTP         | TOTP",
+        "{\"next\":\"TOTP\",\"methods\":{\"TOTP\":true,\"SECURITY_KEY\":true}} | TOTP     | TOTP",
+        "{\"next\":\"SECURITY_KEY\",\"methods\":true}                      | SECURITY_KEY | SECURITY_KEY",
+        "{\"next\":\"SECURITY_KEY\",\"methods\":7}                         | SECURITY_KEY | SECURITY_KEY",
+        "{\"next\":\"TOTP\",\"methods\":null}                              | TOTP         | TOTP"
+    })
+    void should_OfferOnlyTheSecondFactorsAPageCanAskFor(String answer, String next, String methods) {
+        providerSignIn = true;
+        connect();
+        secondFactorAnswer = answer;
+        LoginFlow flow = velodeIdentity.startLogin("user@velode.io", BROWSER, null).flow();
+        LoginStep expected = new LoginStep(
+            LoginStep.Next.valueOf(next), flow, null, null, List.of(methods.split(",")), null);
+
+        LoginStep emailed = velodeIdentity.submitLoginCode(flow, "66666666", BROWSER);
+        OAuthStart started = velodeIdentity.startOAuthLogin("google", BROWSER, null);
+        LoginStep returned = velodeIdentity.completeOAuthLogin(
+            started.flow(), OAUTH_STATE, "second-factor-code", null, null, BROWSER);
+
+        assertThat(emailed).isEqualTo(expected);
+        assertThat(emailed.failed()).isFalse();
+        assertThat(returned).isEqualTo(expected);
+    }
+
+    /** What Identity gives the browser to sign may come with the second factors it names; a step keeps both. */
+    @Test
+    void should_KeepTheOptionsOfAStepThatAlsoNamesTheSecondFactors() throws Exception {
+        connect();
+        secondFactorAnswer = "{\"next\":\"SECURITY_KEY\",\"methods\":[\"SECURITY_KEY\",\"TOTP\"],\"options\":"
+            + quoted(KEY_OPTIONS) + "}";
+        LoginFlow flow = velodeIdentity.startLogin("user@velode.io", BROWSER, null).flow();
+
+        assertThat(velodeIdentity.submitLoginCode(flow, "66666666", BROWSER)).isEqualTo(new LoginStep(
+            LoginStep.Next.SECURITY_KEY, flow, null, null, List.of("SECURITY_KEY", "TOTP"), KEY_OPTIONS));
+
+        VelodeIdentityFilter filter = filter();
+        Cookie flowCookie = flow(filter, "POST", "start", "{\"email\":\"user@velode.io\"}", null)
+            .getCookie("velode_identity_flow");
+        MockHttpServletResponse asked = flow(filter, "POST", "code", "{\"code\":\"66666666\"}", flowCookie);
+        assertThat(asked.getContentAsString()).isEqualTo(
+            "{\"next\":\"SECURITY_KEY\",\"methods\":[\"SECURITY_KEY\",\"TOTP\"],\"options\":" + quoted(KEY_OPTIONS) + "}");
+        assertThat(answer(asked)).containsEntry("options", KEY_OPTIONS);
+    }
+
+    /** A second factor continues a flow, so an answer that asks for one where no flow is in progress is no step. */
+    @ParameterizedTest
+    @ValueSource(strings = {"TOTP", "SECURITY_KEY"})
+    void should_FailTheSignIn_when_IdentityAsksForASecondFactorWithoutAFlowInProgress(String next) {
+        connect();
+        passkeyStartAnswer = "{\"next\":\"" + next + "\",\"methods\":[\"" + next + "\"],\"options\":\"{}\"}";
+
+        LoginStep step = velodeIdentity.startPasskeyLogin(BROWSER);
+
+        assertThat(step.failed()).isTrue();
+        assertThat(step.error()).isEqualTo(LoginStep.LOGIN_FAILED);
+        assertThat(step.next()).isNull();
+        assertThat(step.flow()).isNull();
+        assertThat(step.methods()).isEmpty();
+        assertThat(step.options()).isNull();
+    }
+
+    /**
+     * A passkey signs in on the application's own page with no email first: Identity starts a flow with what the
+     * browser signs, takes what it signed and issues a session, confirmed like any other.
+     */
+    @Test
+    void should_SignInWithAPasskeyOnTheApplicationsOwnPage_when_IdentityDecidesEveryStep() {
+        LoginFlow flow = new LoginFlow(UUID.fromString(FLOW_ID), FLOW_SECRET);
+        assertThat(velodeIdentity.startPasskeyLogin(BROWSER).error()).isEqualTo(LoginStep.NOT_CONNECTED);
+        assertThat(velodeIdentity.submitPasskey(flow, CREDENTIAL, BROWSER).error()).isEqualTo(LoginStep.NOT_CONNECTED);
+        connect();
+
+        // Identity offers no passkeys to an application outside the organization's application domains.
+        assertThat(velodeIdentity.loginOptions())
+            .contains(new LoginOptions("site-key", "identity_start", null, List.of(), false));
+        LoginStep unavailable = velodeIdentity.startPasskeyLogin(BROWSER);
+        assertThat(unavailable.error()).isEqualTo("PASSKEYS_UNAVAILABLE");
+        assertThat(unavailable.flow()).isNull();
+        assertThat(unavailable.options()).isNull();
+
+        passkeys = "true";
+        assertThat(velodeIdentity.loginOptions())
+            .contains(new LoginOptions("site-key", "identity_start", null, List.of(), true));
+        LoginStep started = velodeIdentity.startPasskeyLogin(BROWSER);
+        assertThat(started).isEqualTo(new LoginStep(LoginStep.Next.PASSKEY, flow, null, null, List.of(), KEY_OPTIONS));
+        assertThat(started.failed()).isFalse();
+        assertThat(started.toString()).doesNotContain(FLOW_SECRET);
+        // Starting names no flow: Identity makes one.
+        assertThat(sentTo("/login-flow/passkey-options")).isEqualTo(Map.of("appSlug", "lista",
+            "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT));
+
+        assertThat(velodeIdentity.submitPasskey(started.flow(), "{}", BROWSER).error()).isEqualTo("INVALID_CREDENTIAL");
+        LoginStep done = velodeIdentity.submitPasskey(started.flow(), CREDENTIAL, BROWSER);
+        assertThat(done.next()).isEqualTo(LoginStep.Next.DONE);
+        assertThat(done.session().token()).isEqualTo("valid-token");
+        assertThat(done.session().user().userId()).hasToString(USER_ID);
+        assertThat(done.flow()).isNull();
+        assertThat(done.methods()).isEmpty();
+        assertThat(done.options()).isNull();
+        assertThat(sentTo("/login-flow/passkey")).isEqualTo(Map.of("appSlug", "lista", "credential", CREDENTIAL,
+            "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT, "flowId", FLOW_ID, "flowSecret", FLOW_SECRET));
+        assertThat(paths.getLast()).isEqualTo("/verify");
+        assertThat(requests.getLast()).contains("\"token\":\"valid-token\"");
+
+        LoginStep disowned = velodeIdentity.submitPasskey(flow, DISOWNED_CREDENTIAL, BROWSER);
+        assertThat(disowned.error()).isEqualTo(LoginStep.LOGIN_FAILED);
+        assertThat(disowned.session()).isNull();
+        assertThat(velodeIdentity.submitPasskey(new LoginFlow(UUID.randomUUID(), FLOW_SECRET), CREDENTIAL, BROWSER).error())
+            .isEqualTo("NO_FLOW");
+    }
+
+    /**
+     * A passkey sign-in goes on only with the flow Identity started and what the browser signs: an answer without
+     * either, or that is no start of a passkey sign-in, fails the sign-in, and the page keeps no flow of it.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "{}",
+        "{\"next\":\"PASSKEY\"}",
+        "{\"next\":\"PASSKEY\",\"flowId\":\"ID\",\"flowSecret\":\"SECRET\"}",
+        "{\"next\":\"PASSKEY\",\"options\":\"{}\"}",
+        "{\"next\":\"PASSKEY\",\"flowSecret\":\"SECRET\",\"options\":\"{}\"}",
+        "{\"next\":\"PASSKEY\",\"flowId\":\"ID\",\"options\":\"{}\"}",
+        "{\"next\":\"PASSKEY\",\"flowId\":\"not-a-uuid\",\"flowSecret\":\"SECRET\",\"options\":\"{}\"}",
+        "{\"next\":\"PASSKEY\",\"flowId\":\"\",\"flowSecret\":\"SECRET\",\"options\":\"{}\"}",
+        "{\"next\":\"PASSKEY\",\"flowId\":[\"ID\"],\"flowSecret\":\"SECRET\",\"options\":\"{}\"}",
+        "{\"next\":\"passkey\",\"flowId\":\"ID\",\"flowSecret\":\"SECRET\",\"options\":\"{}\"}",
+        "{\"next\":\"HOSTED_LOGIN\",\"flowId\":\"ID\",\"flowSecret\":\"SECRET\",\"options\":\"{}\"}",
+        "{\"flowId\":\"ID\",\"flowSecret\":\"SECRET\",\"options\":\"{}\"}"
+    })
+    void should_FailThePasskeySignIn_when_IdentityStartsItWithoutAFlowOrOptions(String answer) throws Exception {
+        connect();
+        passkeyStartAnswer = answer.replace("\"ID\"", "\"" + FLOW_ID + "\"").replace("\"SECRET\"", "\"" + FLOW_SECRET + "\"");
+
+        assertPasskeySignInFails();
+    }
+
+    /**
+     * The flow's secret goes in the flow cookie, where dots separate it from what follows, and back to Identity: one
+     * that is not a secret as Identity makes them, as a provider sign-in's start also requires, starts no sign-in.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"", " ", "bad secret", "bad.secret", "SECRET.google.Lw", "secret=", "sec/ret+", "sécret",
+        "LONG"})
+    void should_FailThePasskeySignIn_when_IdentityNamesAFlowSecretThatIsNotOne(String secret) throws Exception {
+        connect();
+        String named = secret.replace("SECRET", FLOW_SECRET).replace("LONG", "F".repeat(257));
+        passkeyStartAnswer = "{\"next\":\"PASSKEY\",\"flowId\":\"" + FLOW_ID + "\",\"flowSecret\":" + quoted(named)
+            + ",\"options\":" + quoted(KEY_OPTIONS) + "}";
+
+        assertPasskeySignInFails();
+    }
+
+    /** JSON says "no options" with a null as well as by leaving them out. */
+    @Test
+    void should_FailThePasskeySignIn_when_IdentitysOptionsAreNull() throws Exception {
+        connect();
+        passkeyStartAnswer = "{\"next\":\"PASSKEY\",\"flowId\":\"" + FLOW_ID + "\",\"flowSecret\":\"" + FLOW_SECRET
+            + "\",\"options\":null}";
+
+        assertPasskeySignInFails();
+    }
+
+    /** Identity's flow secrets are base64url text of up to 256 characters; any of them starts the sign-in. */
+    @ParameterizedTest
+    @ValueSource(strings = {"A", "a-Z_09", "LONGEST"})
+    void should_StartThePasskeySignIn_when_TheFlowSecretIsOneIdentityMakes(String secret) throws Exception {
+        connect();
+        String named = secret.replace("LONGEST", "-_".repeat(128));
+        passkeyStartAnswer = "{\"next\":\"PASSKEY\",\"flowId\":\"" + FLOW_ID + "\",\"flowSecret\":\"" + named
+            + "\",\"options\":" + quoted(KEY_OPTIONS) + "}";
+
+        LoginStep started = velodeIdentity.startPasskeyLogin(BROWSER);
+        MockHttpServletResponse answered = flow(filter(), "POST", "passkey-options", "{}", null);
+
+        assertThat(started).isEqualTo(new LoginStep(
+            LoginStep.Next.PASSKEY, new LoginFlow(UUID.fromString(FLOW_ID), named), null, null, List.of(), KEY_OPTIONS));
+        assertThat(answered.getStatus()).isEqualTo(200);
+        assertThat(answered.getCookie("velode_identity_flow").getValue()).isEqualTo(FLOW_ID + "." + named);
+    }
+
+    /** No passkey sign-in started, for the application and for the page alike: no flow is kept and nobody signs in. */
+    private void assertPasskeySignInFails() throws Exception {
+        LoginStep step = velodeIdentity.startPasskeyLogin(BROWSER);
+        MockHttpServletResponse answered = flow(filter(), "POST", "passkey-options", "{}", null);
+
+        assertThat(step).isEqualTo(new LoginStep(null, null, null, LoginStep.LOGIN_FAILED));
+        assertThat(step.failed()).isTrue();
+        assertThat(answered.getContentAsString()).isEqualTo("{\"error\":\"LOGIN_FAILED\"}");
+        assertThat(answered.getStatus()).isEqualTo(503);
+        assertThat(answered.getCookies()).isEmpty();
+    }
+
+    /**
+     * Identity says whether the page may offer a passkey sign-in, and only its JSON {@code true} is a yes. One that
+     * does not say, as an Identity before passkeys on an application's page does not, offers none.
+     */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', nullValues = "ABSENT", value = {
+        "ABSENT | false",
+        "true   | true",
+        "false  | false",
+        "null   | false",
+        "1      | false",
+        "\"yes\" | false",
+        "[true] | false",
+        "{\"offered\":true} | false"
+    })
+    void should_OfferPasskeysOnlyWhenIdentitySaysSo(String told, boolean offered) throws Exception {
+        connect();
+        passkeys = told;
+
+        assertThat(velodeIdentity.loginOptions())
+            .contains(new LoginOptions("site-key", "identity_start", null, List.of(), offered));
+        MockHttpServletResponse options = flow(filter(), "GET", "options", null, null);
+        assertThat(options.getContentAsString()).isEqualTo("{\"turnstileSiteKey\":\"site-key\","
+            + "\"turnstileAction\":\"identity_start\",\"providers\":[],\"passkeys\":" + offered + "}");
+        assertThat(answer(options)).containsEntry("passkeys", offered);
+    }
+
+    /**
+     * The options travel as text from Identity to the page, and the credential back, inside two JSON documents each.
+     * Neither is changed on the way, whatever quotes, backslashes or control characters it holds, and every document
+     * the connector writes stays JSON.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "{\"challenge\":\"a\\\"b\",\"extensions\":{\"appid\":\"https:\\/\\/velode.io\\\\\"},\"list\":[1,2,{\"a\":\"b,c\"}]}",
+        "{quote \" backslash \\ both \\\" \\\\ escapes \\n \\u0041 \\/",
+        "{\",\"next\":\"DONE\",\"error\":\"",
+        "{ends with a backslash \\",
+        "{ends with a quote \"",
+        "{line\nbreak\rreturn\ttab\bbackspace\fform feed \u0001\u001f\u007f",
+        "{café 中 😀   </script>"
+    })
+    void should_PassTheOptionsAndTheCredentialThroughUnchanged(String text) throws Exception {
+        connect();
+        passkeys = "true";
+        keyOptions = text;
+        LoginFlow flow = velodeIdentity.startLogin("user@velode.io", BROWSER, null).flow();
+
+        assertThat(velodeIdentity.securityKeyOptions(flow, BROWSER).options()).isEqualTo(text);
+        assertThat(velodeIdentity.startPasskeyLogin(BROWSER).options()).isEqualTo(text);
+        velodeIdentity.submitSecurityKey(flow, text, BROWSER, null);
+        assertThat(sentTo("/login-flow/security-key")).containsEntry("credential", text);
+        velodeIdentity.submitPasskey(flow, text, BROWSER);
+        assertThat(sentTo("/login-flow/passkey")).containsEntry("credential", text);
+        requests.clear();
+        paths.clear();
+
+        VelodeIdentityFilter filter = filter();
+        MockHttpServletResponse started = flow(filter, "POST", "passkey-options", "{}", null);
+        assertThat(started.getStatus()).isEqualTo(200);
+        assertThat(answer(started)).containsOnlyKeys("next", "options").containsEntry("next", "PASSKEY")
+            .containsEntry("options", text);
+        Cookie flowCookie = started.getCookie("velode_identity_flow");
+        MockHttpServletResponse offered = flow(filter, "POST", "security-key-options", "{}", flowCookie);
+        assertThat(offered.getStatus()).isEqualTo(200);
+        assertThat(answer(offered)).containsOnlyKeys("next", "methods", "options").containsEntry("next", "SECURITY_KEY")
+            .containsEntry("methods", List.of("SECURITY_KEY")).containsEntry("options", text);
+
+        String page = "{\"credential\":" + quoted(text) + "}";
+        assertThat(flow(filter, "POST", "security-key", page, flowCookie).getContentAsString())
+            .isEqualTo("{\"error\":\"INVALID_CREDENTIAL\"}");
+        assertThat(sentTo("/login-flow/security-key")).containsEntry("credential", text)
+            .containsEntry("flowId", FLOW_ID).containsEntry("flowSecret", FLOW_SECRET);
+        assertThat(flow(filter, "POST", "passkey", page, flowCookie).getContentAsString())
+            .isEqualTo("{\"error\":\"INVALID_CREDENTIAL\"}");
+        assertThat(sentTo("/login-flow/passkey")).containsEntry("credential", text)
+            .containsEntry("flowId", FLOW_ID).containsEntry("flowSecret", FLOW_SECRET);
+    }
+
+    /**
+     * The page goes through the connector alone for a security key: the code step says what the account can give,
+     * the flow stays in its cookie, and only what Identity accepts sets the session cookie.
+     */
+    @Test
+    void should_UseTheSecurityKeyThroughTheConnectorsSteps_when_TheAccountHasOne() throws Exception {
+        connect();
+        VelodeIdentityFilter filter = filter();
+        secondFactorAnswer = "{\"next\":\"SECURITY_KEY\",\"methods\":[\"TOTP\",\"SECURITY_KEY\"]}";
+
+        Cookie flowCookie = flow(filter, "POST", "start", "{\"email\":\"user@velode.io\"}", null)
+            .getCookie("velode_identity_flow");
+        MockHttpServletResponse asked = flow(filter, "POST", "code", "{\"code\":\"66666666\"}", flowCookie);
+        assertThat(asked.getStatus()).isEqualTo(200);
+        assertThat(asked.getContentAsString()).isEqualTo("{\"next\":\"SECURITY_KEY\",\"methods\":[\"TOTP\",\"SECURITY_KEY\"]}");
+        assertThat(asked.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(asked.getCookie("velode_identity_flow").getValue()).isEqualTo(FLOW_ID + "." + FLOW_SECRET);
+
+        MockHttpServletResponse offered = flow(filter, "POST", "security-key-options", "{}", flowCookie);
+        assertThat(offered.getStatus()).isEqualTo(200);
+        assertThat(offered.getContentAsString()).isEqualTo(
+            "{\"next\":\"SECURITY_KEY\",\"methods\":[\"SECURITY_KEY\"],\"options\":" + quoted(KEY_OPTIONS) + "}");
+        assertThat(offered.getCookie("velode_identity_flow").getValue()).isEqualTo(FLOW_ID + "." + FLOW_SECRET);
+        assertThat(sentTo("/login-flow/security-key-options")).isEqualTo(Map.of("appSlug", "lista",
+            "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT, "flowId", FLOW_ID, "flowSecret", FLOW_SECRET));
+
+        MockHttpServletResponse wrong = flow(filter, "POST", "security-key", "{\"credential\":\"{}\"}", flowCookie);
+        assertThat(wrong.getStatus()).isEqualTo(400);
+        assertThat(wrong.getContentAsString()).isEqualTo("{\"error\":\"INVALID_CREDENTIAL\"}");
+        assertThat(wrong.getCookies()).isEmpty();
+
+        MockHttpServletResponse done = flow(filter, "POST", "security-key",
+            "{\"credential\":" + quoted(CREDENTIAL) + "}", flowCookie);
+        assertThat(done.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
+        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE)).satisfies(session -> {
+            assertThat(session.getValue()).isEqualTo("valid-token");
+            assertThat(session.isHttpOnly()).isTrue();
+        });
+        assertThat(done.getCookie("velode_identity_flow").getMaxAge()).isZero();
+        assertThat(sentTo("/login-flow/security-key")).isEqualTo(Map.of("appSlug", "lista", "credential", CREDENTIAL,
+            "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT, "flowId", FLOW_ID, "flowSecret", FLOW_SECRET));
+
+        MockHttpServletResponse disowned = flow(filter, "POST", "security-key",
+            "{\"credential\":" + quoted(DISOWNED_CREDENTIAL) + "}", flowCookie);
+        assertThat(disowned.getStatus()).isEqualTo(503);
+        assertThat(disowned.getContentAsString()).isEqualTo("{\"error\":\"LOGIN_FAILED\"}");
+        assertThat(disowned.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+    }
+
+    /** The page goes through the connector alone for a passkey too: options, the start, the answer and the cookies. */
+    @Test
+    void should_SignInWithAPasskeyThroughTheConnectorsSteps_when_IdentityOffersThem() throws Exception {
+        connect();
+        VelodeIdentityFilter filter = filter();
+
+        MockHttpServletResponse refused = flow(filter, "POST", "passkey-options", "{}", null);
+        assertThat(refused.getStatus()).isEqualTo(400);
+        assertThat(refused.getContentAsString()).isEqualTo("{\"error\":\"PASSKEYS_UNAVAILABLE\"}");
+        assertThat(refused.getCookies()).isEmpty();
+
+        passkeys = "true";
+        assertThat(flow(filter, "GET", "options", null, null).getContentAsString()).isEqualTo(
+            "{\"turnstileSiteKey\":\"site-key\",\"turnstileAction\":\"identity_start\",\"providers\":[],\"passkeys\":true}");
+        MockHttpServletResponse started = flow(filter, "POST", "passkey-options", "{}", null);
+        assertThat(started.getStatus()).isEqualTo(200);
+        assertThat(started.getContentAsString())
+            .isEqualTo("{\"next\":\"PASSKEY\",\"options\":" + quoted(KEY_OPTIONS) + "}");
+        assertThat(started.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        Cookie flowCookie = started.getCookie("velode_identity_flow");
+        assertThat(flowCookie.getValue()).isEqualTo(FLOW_ID + "." + FLOW_SECRET);
+        assertThat(flowCookie.isHttpOnly()).isTrue();
+        assertThat(flowCookie.getSecure()).isTrue();
+        assertThat(flowCookie.getMaxAge()).isEqualTo(1200);
+        assertThat(sentTo("/login-flow/passkey-options")).isEqualTo(Map.of("appSlug", "lista",
+            "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT));
+
+        assertThat(flow(filter, "POST", "passkey", "{\"credential\":" + quoted(CREDENTIAL) + "}", null)
+            .getContentAsString()).isEqualTo("{\"error\":\"NO_FLOW\"}");
+        MockHttpServletResponse wrong = flow(filter, "POST", "passkey", "{\"credential\":\"{}\"}", flowCookie);
+        assertThat(wrong.getStatus()).isEqualTo(400);
+        assertThat(wrong.getContentAsString()).isEqualTo("{\"error\":\"INVALID_CREDENTIAL\"}");
+        assertThat(wrong.getCookies()).isEmpty();
+
+        MockHttpServletResponse done = flow(filter, "POST", "passkey",
+            "{\"credential\":" + quoted(CREDENTIAL) + "}", flowCookie);
+        assertThat(done.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
+        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
+        assertThat(done.getCookie("velode_identity_flow").getMaxAge()).isZero();
+        assertThat(sentTo("/login-flow/passkey")).isEqualTo(Map.of("appSlug", "lista", "credential", CREDENTIAL,
+            "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT, "flowId", FLOW_ID, "flowSecret", FLOW_SECRET));
+    }
+
+    /**
+     * A provider sign-in of an account with a security key returns to the application's sign-in page with the flow
+     * cookie it started with, and the key finishes it there. Of what Identity names, only the second factors a page
+     * can ask for reach the page's address.
+     */
+    @Test
+    void should_GoOnWithTheSecurityKeyOnTheSignInPage_when_ProviderReturnsTheBrowser() throws Exception {
+        providerSignIn = true;
+        connect();
+        VelodeIdentityFilter filter = filter();
+        secondFactorAnswer = "{\"next\":\"SECURITY_KEY\","
+            + "\"methods\":[\"TOTP\",\"x&error=LOCKED\",\"SECURITY_KEY\",\"TOTP,SECURITY_KEY\",\"https://evil.example\"]}";
+        Cookie started = flow(filter, "POST", "oauth-start", "{\"provider\":\"google\",\"returnTo\":\"/calendar\"}", null)
+            .getCookie("velode_identity_flow");
+        MockHttpServletRequest callback = new MockHttpServletRequest("GET", VelodeIdentity.OAUTH_CALLBACK_PATH);
+        callback.setCookies(started);
+        callback.addHeader("Sec-Fetch-Site", "cross-site");
+        callback.setParameter("state", OAUTH_STATE);
+        callback.setParameter("code", "second-factor-code");
+
+        MockHttpServletResponse asked = send(filter, callback);
+
+        assertThat(asked.getStatus()).isEqualTo(303);
+        assertThat(asked.getHeader("Location"))
+            .isEqualTo("/login?step=security-key&methods=TOTP,SECURITY_KEY&returnTo=%2Fcalendar");
+        assertThat(asked.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        Cookie kept = asked.getCookie("velode_identity_flow");
+        assertThat(kept.getValue()).isEqualTo(started.getValue());
+        assertThat(kept.getMaxAge()).isEqualTo(1200);
+
+        assertThat(answer(flow(filter, "POST", "security-key-options", "{}", kept))).containsEntry("options", KEY_OPTIONS);
+        MockHttpServletResponse done = flow(filter, "POST", "security-key",
+            "{\"credential\":" + quoted(CREDENTIAL) + "}", kept);
+        assertThat(done.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
+        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
+        assertThat(done.getCookie("velode_identity_flow").getMaxAge()).isZero();
+
+        // An account with one second factor has no choice to tell the page about.
+        secondFactorAnswer = "{\"next\":\"SECURITY_KEY\",\"methods\":[\"SECURITY_KEY\"]}";
+        assertThat(send(filter, callback).getHeader("Location")).isEqualTo("/login?step=security-key&returnTo=%2Fcalendar");
+        secondFactorAnswer = "{\"next\":\"TOTP\",\"methods\":[\"TOTP\",\"SECURITY_KEY\"]}";
+        assertThat(send(filter, callback).getHeader("Location"))
+            .isEqualTo("/login?step=totp&methods=TOTP,SECURITY_KEY&returnTo=%2Fcalendar");
+    }
+
+    /**
+     * An application updated before Identity keeps working: Identity offers no passkeys, names no second factors
+     * but the one it asks for, and a page that asks for a key anyway gets a refusal, no flow and no session.
+     */
+    @Test
+    void should_OfferNoKeys_when_IdentityHasNoSecurityKeyOrPasskeySteps() throws Exception {
+        keySteps = false;
+        connect();
+        VelodeIdentityFilter filter = filter();
+
+        assertThat(velodeIdentity.loginOptions()).hasValueSatisfying(options ->
+            assertThat(options.passkeys()).isFalse());
+        LoginFlow flow = velodeIdentity.startLogin("user@velode.io", BROWSER, null).flow();
+        assertThat(velodeIdentity.submitLoginCode(flow, "22222222", BROWSER))
+            .isEqualTo(new LoginStep(LoginStep.Next.TOTP, flow, null, null, List.of("TOTP"), null));
+        assertThat(velodeIdentity.startPasskeyLogin(BROWSER).failed()).isTrue();
+        assertThat(velodeIdentity.securityKeyOptions(flow, BROWSER).failed()).isTrue();
+        assertThat(velodeIdentity.submitSecurityKey(flow, CREDENTIAL, BROWSER, null).failed()).isTrue();
+        assertThat(velodeIdentity.submitPasskey(flow, CREDENTIAL, BROWSER).failed()).isTrue();
+
+        Cookie flowCookie = flow(filter, "POST", "start", "{\"email\":\"user@velode.io\"}", null)
+            .getCookie("velode_identity_flow");
+        assertThat(flow(filter, "POST", "code", "{\"code\":\"22222222\"}", flowCookie).getContentAsString())
+            .isEqualTo("{\"next\":\"TOTP\",\"methods\":[\"TOTP\"]}");
+        for (String step : new String[] {"security-key-options", "security-key", "passkey-options", "passkey"}) {
+            MockHttpServletResponse refused = flow(filter, "POST", step,
+                "{\"credential\":" + quoted(CREDENTIAL) + "}", "passkey-options".equals(step) ? null : flowCookie);
+
+            assertThat(refused.getStatus()).as(step).isEqualTo(503);
+            assertThat(answer(refused)).as(step).containsOnlyKeys("error");
+            assertThat(refused.getCookies()).as(step).isEmpty();
+        }
+    }
+
+    /**
+     * Code written before security keys builds its steps as before: none names a second factor or holds options.
+     * The second factors of a step are its own, whatever becomes of the list they were given in.
+     */
+    @Test
+    void should_KeepAStepsSecondFactorsAsTheyWereGiven() {
+        LoginFlow flow = new LoginFlow(UUID.fromString(FLOW_ID), FLOW_SECRET);
+
+        LoginStep former = new LoginStep(LoginStep.Next.TOTP, flow, null, null);
+        assertThat(former).isEqualTo(new LoginStep(LoginStep.Next.TOTP, flow, null, null, List.of(), null));
+        assertThat(former.methods()).isEmpty();
+        assertThat(former.options()).isNull();
+        assertThat(new LoginStep(LoginStep.Next.TOTP, flow, null, null, null, null).methods()).isEmpty();
+        assertThat(LoginStep.failed("INVALID_CREDENTIAL").methods()).isEmpty();
+        assertThat(LoginStep.failed("INVALID_CREDENTIAL").options()).isNull();
+
+        List<String> named = new ArrayList<>(List.of("TOTP"));
+        LoginStep step = new LoginStep(LoginStep.Next.TOTP, flow, null, null, named, null);
+        named.add("SECURITY_KEY");
+        assertThat(step.methods()).containsExactly("TOTP");
+        assertThatThrownBy(() -> step.methods().add("SECURITY_KEY")).isInstanceOf(UnsupportedOperationException.class);
+
+        assertThat(LoginStep.METHODS).containsExactly("TOTP", "SECURITY_KEY");
+        assertThat(LoginStep.Next.values()).extracting(Enum::name)
+            .containsExactly("EMAIL_CODE", "TOTP", "SECURITY_KEY", "PASSKEY", "DONE");
     }
 
     private MockHttpServletResponse flow(
@@ -1173,6 +1787,17 @@ class VelodeIdentityTest {
         int index = paths.lastIndexOf(path);
         assertThat(index).as(path).isNotNegative();
         return requests.get(index);
+    }
+
+    /** The fields of what the connector last sent to a path of the organization's API. */
+    private Map<String, Object> sentTo(String path) {
+        return sent(lastSentTo(path));
+    }
+
+    /** The fields of a JSON answer of the connector's own steps. */
+    private static Map<String, Object> answer(MockHttpServletResponse response) throws Exception {
+        assertThat(response.getContentType()).startsWithIgnoringCase("application/json");
+        return sent(response.getContentAsString(StandardCharsets.UTF_8));
     }
 
     private String host() {
@@ -1599,12 +2224,15 @@ class VelodeIdentityTest {
      * Identity decides each step; 22222222 belongs to an account with TOTP, 33333333 yields a token it disowns,
      * 44444444 a session without an expiry, and broken@velode.io a flow without a usable identifier. 55555555 and
      * the provider's {@code hosted-code} get the answer of an Identity that finishes the sign-in on its own page,
-     * and the authenticator code 654321 is taken only with a solved Turnstile token.
+     * and the authenticator code 654321 is taken only with a solved Turnstile token. 66666666 and the provider's
+     * {@code second-factor-code} get the answer a test chose, and a passkey sign-in starts only when Identity's
+     * options offer passkeys.
      */
     private void loginFlow(HttpExchange exchange, String step, String body) throws IOException {
         boolean ownFlow = body.contains("\"flowId\":\"" + FLOW_ID + "\",\"flowSecret\":\"" + FLOW_SECRET + "\"");
         String issued = body.contains("\"code\":\"33333333\"") ? "forged-token" : "valid-token";
-        if (!providerSignIn && step.startsWith("oauth-")) {
+        if ((!providerSignIn && step.startsWith("oauth-"))
+            || (!keySteps && (step.startsWith("security-key") || step.startsWith("passkey")))) {
             respond(exchange, 404, "{\"status\":404,\"error\":\"Not Found\",\"path\":\"/login-flow/" + step + "\"}");
             return;
         }
@@ -1614,7 +2242,8 @@ class VelodeIdentityTest {
                     + (startTurnstile ? ",\"turnstileAction\":\"identity_start\"" : "")
                     + (secondFactorTurnstileAction != null
                         ? ",\"secondFactorTurnstileAction\":\"" + secondFactorTurnstileAction + "\"" : "")
-                    + (providerSignIn ? ",\"providers\":[\"google\",\"Not A Provider\",7]" : "") + "}}");
+                    + (providerSignIn ? ",\"providers\":[\"google\",\"Not A Provider\",7]" : "")
+                    + (passkeys != null ? ",\"passkeys\":" + passkeys : "") + "}}");
             case "oauth-start" -> oauthStart(exchange, body);
             case "oauth-callback" -> {
                 if (!ownFlow || !body.contains("\"state\":\"" + OAUTH_STATE + "\"")) {
@@ -1623,6 +2252,8 @@ class VelodeIdentityTest {
                     respond(exchange, 400, "{\"status\":400,\"error\":\"OAUTH_CANCELLED\",\"message\":\"Cancelled\"}");
                 } else if (body.contains("\"code\":\"totp-code\"")) {
                     respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"TOTP\"}}");
+                } else if (body.contains("\"code\":\"second-factor-code\"")) {
+                    respond(exchange, 200, "{\"success\":true,\"data\":" + secondFactorAnswer + "}");
                 } else if (body.contains("\"code\":\"hosted-code\"")) {
                     respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"HOSTED_LOGIN\"}}");
                 } else if (body.contains("\"code\":\"done-code\"")) {
@@ -1643,6 +2274,8 @@ class VelodeIdentityTest {
             case "email-code" -> {
                 if (ownFlow && body.contains("\"code\":\"22222222\"")) {
                     respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"TOTP\"}}");
+                } else if (ownFlow && body.contains("\"code\":\"66666666\"")) {
+                    respond(exchange, 200, "{\"success\":true,\"data\":" + secondFactorAnswer + "}");
                 } else if (ownFlow && body.contains("\"code\":\"55555555\"")) {
                     respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"HOSTED_LOGIN\"}}");
                 } else if (ownFlow && body.contains("\"code\":\"44444444\"")) {
@@ -1664,8 +2297,76 @@ class VelodeIdentityTest {
                     respond(exchange, 400, "{\"status\":400,\"error\":\"INVALID_CODE\",\"message\":\"The code is not valid\"}");
                 }
             }
+            case "security-key-options" -> {
+                if (ownFlow) {
+                    respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"SECURITY_KEY\",\"options\":"
+                        + quoted(keyOptions) + "}}");
+                } else {
+                    respond(exchange, 400, "{\"status\":400,\"error\":\"NO_FLOW\",\"message\":\"No sign-in to continue\"}");
+                }
+            }
+            case "security-key" -> signed(exchange, ownFlow, body, true);
+            case "passkey-options" -> {
+                if (passkeyStartAnswer != null) {
+                    respond(exchange, 200, "{\"success\":true,\"data\":" + passkeyStartAnswer + "}");
+                } else if ("true".equals(passkeys)) {
+                    respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"PASSKEY\",\"flowId\":\"" + FLOW_ID
+                        + "\",\"flowSecret\":\"" + FLOW_SECRET + "\",\"options\":" + quoted(keyOptions) + "}}");
+                } else {
+                    respond(exchange, 400, "{\"status\":400,\"error\":\"PASSKEYS_UNAVAILABLE\",\"message\":\"Not offered\"}");
+                }
+            }
+            case "passkey" -> signed(exchange, ownFlow, body, false);
             default -> respond(exchange, 404, "");
         }
+    }
+
+    /**
+     * Identity takes what the key of the tests signed, for the flow in progress. The disowned credential gets a
+     * session token Identity then disowns, and the guarded one, as a second factor, is taken only with a solved
+     * Turnstile token; any other is not accepted.
+     */
+    private void signed(HttpExchange exchange, boolean ownFlow, String body, boolean secondFactor) throws IOException {
+        Object credential = sent(body).get("credential");
+        boolean guarded = secondFactor && GUARDED_CREDENTIAL.equals(credential);
+        if (!ownFlow) {
+            respond(exchange, 400, "{\"status\":400,\"error\":\"NO_FLOW\",\"message\":\"No sign-in to continue\"}");
+        } else if (guarded && !body.contains("\"turnstileToken\":\"solved-token\"")) {
+            respond(exchange, 400, "{\"status\":400,\"error\":\"TURNSTILE_REJECTED\",\"message\":\"Solve it\"}");
+        } else if (guarded || CREDENTIAL.equals(credential)) {
+            respondDone(exchange, "valid-token");
+        } else if (DISOWNED_CREDENTIAL.equals(credential)) {
+            respondDone(exchange, "forged-token");
+        } else {
+            respond(exchange, 400, "{\"status\":400,\"error\":\"INVALID_CREDENTIAL\",\"message\":\"Not accepted\"}");
+        }
+    }
+
+    /**
+     * The fields of a JSON object the connector sent or answered, read by a parser that takes nothing but JSON: no
+     * control character as it is, no loose quote and nothing after the object.
+     */
+    private static Map<String, Object> sent(String body) {
+        try {
+            return (JSONObject) new JSONParser(JSONParser.MODE_RFC4627).parse(body);
+        } catch (ParseException | ClassCastException exception) {
+            throw new AssertionError("Not a JSON object: " + body, exception);
+        }
+    }
+
+    /** A text as a JSON string, the way Identity and a page's {@code JSON.stringify} write it. */
+    private static String quoted(String text) {
+        StringBuilder quoted = new StringBuilder("\"");
+        for (char character : text.toCharArray()) {
+            if (character == '"' || character == '\\') {
+                quoted.append('\\').append(character);
+            } else if (character < 0x20) {
+                quoted.append(String.format("\\u%04x", (int) character));
+            } else {
+                quoted.append(character);
+            }
+        }
+        return quoted.append('"').toString();
     }
 
     /**

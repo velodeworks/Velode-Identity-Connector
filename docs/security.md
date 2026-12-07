@@ -70,6 +70,17 @@ names another site, or when it carries neither header, so another site's form ca
 - Identity applies Turnstile, rate limits and lockouts to the browser's address. The page renders the Turnstile
   widget; only Identity, which keeps its secret, checks the token, and only for the application's own host.
 
+**Security keys and passkeys** (`/velode-identity/flow/security-key*`, `/velode-identity/flow/passkey*` and
+`/velode-identity/webauthn.js`):
+
+- The browser signs on the application's own page, for the organization's application domain the application
+  lives under; Identity makes the challenge, uses it once and accepts a signature only from the application's exact
+  origin. The connector passes the options and the signature through and verifies nothing itself.
+- A passkey signs in only when the key verified its user with a PIN or biometric; a security key that is not accepted
+  as a second factor counts as a wrong authenticator code does.
+- The script is a static file of the connector, served from the application's origin with `nosniff`. It calls only
+  the connector's steps of the same origin.
+
 **Provider sign-in on the application's own page** (`/velode-identity/flow/oauth-start` and
 `/velode-identity/oauth/callback`):
 
