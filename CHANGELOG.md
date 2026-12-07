@@ -57,6 +57,11 @@
 - The connector needs only `apiUrl` from Identity's address document and no longer sends `callbackPath` when it
   asks to connect.
 
+### Fixed
+
+- A field Identity answers as `null` is read as absent. It was read as the text `null`, so the sign-in options of
+  an Organization without Turnstile named a site key `null`.
+
 ## 0.9.0
 
 ### Upgrade Notes
