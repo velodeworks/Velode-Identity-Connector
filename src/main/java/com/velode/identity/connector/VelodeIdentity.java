@@ -452,8 +452,8 @@ public class VelodeIdentity {
             case "TOTP" -> secondFactor(LoginStep.Next.TOTP, flow, response);
             case "SECURITY_KEY" -> secondFactor(LoginStep.Next.SECURITY_KEY, flow, response);
             case "PASSKEY" -> continued(response, null)
-                .filter(started -> response.text("options") != null)
-                .map(started -> new LoginStep(LoginStep.Next.PASSKEY, started, null, null, List.of(), response.text("options")));
+                .filter(started -> options(response) != null)
+                .map(started -> new LoginStep(LoginStep.Next.PASSKEY, started, null, null, List.of(), options(response)));
             case "DONE" -> session(response).map(this::confirmed);
             default -> Optional.empty();
         };
@@ -462,10 +462,17 @@ public class VelodeIdentity {
 
     /** The flow goes on with the account's second factor: the one to ask for first and those it can give. */
     private static Optional<LoginStep> secondFactor(LoginStep.Next next, LoginFlow flow, Response response) {
-        List<String> methods = response.texts("methods").stream().filter(LoginStep.METHODS::contains).toList();
+        List<String> methods =
+            response.texts("methods").stream().filter(LoginStep.METHODS::contains).distinct().toList();
         return Optional.ofNullable(flow).map(current -> new LoginStep(
             // An Identity before security keys on an application's page names none: the one it asks for is the only one.
-            next, current, null, null, methods.isEmpty() ? List.of(next.name()) : methods, response.text("options")));
+            next, current, null, null, methods.isEmpty() ? List.of(next.name()) : methods, options(response)));
+    }
+
+    /** What the browser signs: the text of a JSON object, or null for anything else Identity answers there. */
+    private static String options(Response response) {
+        String options = response.text("options");
+        return options != null && options.startsWith("{") ? options : null;
     }
 
     /** The flow Identity started, or the one in progress when it did not name a new one. */
@@ -476,7 +483,10 @@ public class VelodeIdentity {
             return Optional.ofNullable(flow);
         }
         try {
-            return secret == null ? Optional.empty() : Optional.of(new LoginFlow(UUID.fromString(id), secret));
+            // A secret of any other shape is not one Identity makes, and the flow cookie could not carry it whole.
+            return secret == null || !FLOW_SECRET.matcher(secret).matches()
+                ? Optional.empty()
+                : Optional.of(new LoginFlow(UUID.fromString(id), secret));
         } catch (IllegalArgumentException exception) {
             return Optional.empty();
         }
