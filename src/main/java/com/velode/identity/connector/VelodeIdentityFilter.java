@@ -15,6 +15,7 @@ import jakarta.servlet.http.HttpFilter;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -44,7 +45,14 @@ class VelodeIdentityFilter extends HttpFilter {
     private static final String HOME = "/";
     private static final String FLOW_PATH = "/velode-identity/flow/";
     private static final String OAUTH_START_STEP = "oauth-start";
-    private static final Set<String> FLOW_STEPS = Set.of("options", "start", "resend", "code", "totp", OAUTH_START_STEP);
+    private static final String PASSKEY_START_STEP = "passkey-options";
+    private static final Set<String> FLOW_STEPS = Set.of("options", "start", "resend", "code", "totp", OAUTH_START_STEP,
+        "security-key-options", "security-key", PASSKEY_START_STEP, "passkey");
+    /** The steps that carry what a security key signed, which is larger than anything a user types. */
+    private static final Set<String> CREDENTIAL_STEPS = Set.of("security-key", "passkey");
+    private static final int MAX_CREDENTIAL_BODY_BYTES = 32 * 1024;
+    static final String WEBAUTHN_SCRIPT_PATH = "/velode-identity/webauthn.js";
+    private static final String WEBAUTHN_SCRIPT = "webauthn.js";
     private static final String FLOW_COOKIE = "velode_identity_flow";
     private static final Duration FLOW_TTL = Duration.ofMinutes(20);
     private static final String IDENTITY_UNAVAILABLE = "IDENTITY_UNAVAILABLE";
@@ -89,6 +97,7 @@ class VelodeIdentityFilter extends HttpFilter {
         String path = request.getRequestURI().substring(request.getContextPath().length());
         switch (path) {
             case VelodeIdentity.OAUTH_CALLBACK_PATH -> oauthCallback(request, response);
+            case WEBAUTHN_SCRIPT_PATH -> webAuthnScript(request, response);
             case LOGOUT_PATH -> logout(request, response);
             default -> {
                 if (path.startsWith(FLOW_PATH)) {
@@ -128,7 +137,9 @@ class VelodeIdentityFilter extends HttpFilter {
             json(response, HttpServletResponse.SC_FORBIDDEN, Map.of("error", "CROSS_ORIGIN"));
             return;
         }
-        Map<String, Object> body = post ? body(request) : Map.of();
+        Map<String, Object> body = post
+            ? body(request, CREDENTIAL_STEPS.contains(step) ? MAX_CREDENTIAL_BODY_BYTES : MAX_BODY_BYTES)
+            : Map.of();
         if (body == null) {
             json(response, HttpServletResponse.SC_BAD_REQUEST, Map.of("error", "INVALID_REQUEST"));
             return;
@@ -145,7 +156,8 @@ class VelodeIdentityFilter extends HttpFilter {
             Browser browser = Browser.of(request);
             // An authenticator code may continue an email sign-in or a provider sign-in alike.
             Optional<LoginFlow> flow = flowCookie(request).map(FlowCookie::flow);
-            if (!"start".equals(step) && flow.isEmpty()) {
+            boolean starts = "start".equals(step) || PASSKEY_START_STEP.equals(step);
+            if (!starts && flow.isEmpty()) {
                 json(response, HttpServletResponse.SC_BAD_REQUEST, Map.of("error", "NO_FLOW"));
                 return;
             }
@@ -153,6 +165,11 @@ class VelodeIdentityFilter extends HttpFilter {
                 case "start" -> identity.startLogin(text(body, "email"), browser, text(body, "turnstileToken"));
                 case "resend" -> identity.resendLoginCode(flow.get(), browser, text(body, "turnstileToken"));
                 case "code" -> identity.submitLoginCode(flow.get(), text(body, "code"), browser);
+                case "security-key-options" -> identity.securityKeyOptions(flow.get(), browser);
+                case "security-key" -> identity.submitSecurityKey(
+                    flow.get(), text(body, "credential"), browser, text(body, "turnstileToken"));
+                case PASSKEY_START_STEP -> identity.startPasskeyLogin(browser);
+                case "passkey" -> identity.submitPasskey(flow.get(), text(body, "credential"), browser);
                 default -> identity.submitAuthenticatorCode(
                     flow.get(), text(body, "code"), browser, text(body, "turnstileToken"));
             };
@@ -226,11 +243,14 @@ class VelodeIdentityFilter extends HttpFilter {
                 signedIn(step.session(), request, response);
                 seeOther(response, request.getContextPath() + returnTo);
             }
-            case TOTP -> {
-                // The same flow continues with the authenticator code on the application's sign-in page.
+            case TOTP, SECURITY_KEY -> {
+                // The same flow continues with the account's second factor on the application's sign-in page.
                 response.addCookie(cookie(FLOW_COOKIE, flow.get().value(), FLOW_TTL, request));
-                seeOther(response, request.getContextPath() + loginPage + "?step=totp&" + RETURN_PARAMETER + "="
-                    + URLEncoder.encode(returnTo, StandardCharsets.UTF_8));
+                seeOther(response, request.getContextPath() + loginPage
+                    + "?step=" + (step.next() == LoginStep.Next.TOTP ? "totp" : "security-key")
+                    // Only names of this fixed list reach the address.
+                    + (step.methods().size() > 1 ? "&methods=" + String.join(",", step.methods()) : "")
+                    + "&" + RETURN_PARAMETER + "=" + URLEncoder.encode(returnTo, StandardCharsets.UTF_8));
             }
             default -> signInFailed(LoginStep.LOGIN_FAILED, request, response);
         }
@@ -376,6 +396,7 @@ class VelodeIdentityFilter extends HttpFilter {
             }
         }
         fields.put("providers", options.get().providers());
+        fields.put("passkeys", options.get().passkeys());
         json(response, HttpServletResponse.SC_OK, fields);
     }
 
@@ -389,7 +410,35 @@ class VelodeIdentityFilter extends HttpFilter {
         } else {
             response.addCookie(cookie(FLOW_COOKIE, new FlowCookie(step.flow(), null, null).value(), FLOW_TTL, request));
         }
-        json(response, HttpServletResponse.SC_OK, Map.of("next", step.next().name()));
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("next", step.next().name());
+        if (!step.methods().isEmpty()) {
+            fields.put("methods", step.methods());
+        }
+        if (step.options() != null) {
+            // JSON text, as Identity wrote it: the page parses it and gives it to the browser.
+            fields.put("options", step.options());
+        }
+        json(response, HttpServletResponse.SC_OK, fields);
+    }
+
+    /**
+     * The script an application's page loads to use security keys, served from the application's own origin so that
+     * a content security policy of {@code script-src 'self'} admits it. It is the same for every user.
+     */
+    private void webAuthnScript(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        if (!"GET".equals(request.getMethod()) && !"HEAD".equals(request.getMethod())) {
+            response.setHeader("Allow", "GET, HEAD");
+            response.sendError(HttpServletResponse.SC_METHOD_NOT_ALLOWED, "The script is read with a GET");
+            return;
+        }
+        response.setHeader("Cache-Control", "public, max-age=3600");
+        response.setHeader("X-Content-Type-Options", "nosniff");
+        response.setContentType("text/javascript");
+        response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+        try (InputStream script = VelodeIdentityFilter.class.getResourceAsStream(WEBAUTHN_SCRIPT)) {
+            script.transferTo(response.getOutputStream());
+        }
     }
 
     /** The user's session goes in its cookie and the flow that led to it ends. */
@@ -401,8 +450,8 @@ class VelodeIdentityFilter extends HttpFilter {
 
     private static int status(String error) {
         return switch (error) {
-            case "INVALID_CODE", "TURNSTILE_REJECTED", "VALIDATION_ERROR", "PROVIDER_UNAVAILABLE" ->
-                HttpServletResponse.SC_BAD_REQUEST;
+            case "INVALID_CODE", "INVALID_CREDENTIAL", "TURNSTILE_REJECTED", "VALIDATION_ERROR", "PROVIDER_UNAVAILABLE",
+                "PASSKEYS_UNAVAILABLE" -> HttpServletResponse.SC_BAD_REQUEST;
             case "ACCESS_DENIED" -> HttpServletResponse.SC_FORBIDDEN;
             case "LOCKED" -> LOCKED;
             case "RATE_LIMITED" -> TOO_MANY_REQUESTS;
@@ -436,8 +485,12 @@ class VelodeIdentityFilter extends HttpFilter {
 
     /** A small JSON object, or null when the body is too large or not one. */
     private static Map<String, Object> body(HttpServletRequest request) throws IOException {
-        byte[] bytes = request.getInputStream().readNBytes(MAX_BODY_BYTES + 1);
-        if (bytes.length > MAX_BODY_BYTES) {
+        return body(request, MAX_BODY_BYTES);
+    }
+
+    private static Map<String, Object> body(HttpServletRequest request, int maxBytes) throws IOException {
+        byte[] bytes = request.getInputStream().readNBytes(maxBytes + 1);
+        if (bytes.length > maxBytes) {
             return null;
         }
         String text = new String(bytes, StandardCharsets.UTF_8);

@@ -21,11 +21,19 @@
   given. `submitAuthenticatorCode` also takes the Turnstile token, null unless Identity asked for one.
   `LoginOptions` has `secondFactorTurnstileAction` and no constructor without providers.
 - Against an Identity that still finishes some sign-ins on its own page, an account whose only second factor is a
-  security key cannot sign in from the application (`LOGIN_FAILED`) until that Identity offers the security-key
-  steps.
+  security key registered on Identity's own pages cannot sign in from the application (`LOGIN_FAILED`): such a key
+  signs only there. The user registers a key from the application, or an administrator resets the old ones.
+- `LoginOptions` and `LoginStep` have new components; code that constructs `LoginOptions` passes `passkeys`.
 
 ### Added
 
+- Security keys and passkeys on the application's own page, against an Identity with the security-key steps of the
+  `login-flow` protocol: `POST /velode-identity/flow/{security-key-options,security-key,passkey-options,passkey}`
+  and `GET /velode-identity/webauthn.js`, a script served from the application's origin that runs them
+  (`VelodeIdentityKeys.securityKey()` and `.passkey()`). The code step and the provider callback answer `methods`,
+  and `next` may be `SECURITY_KEY`; `flow/options` answers `passkeys`. `VelodeIdentity.securityKeyOptions`,
+  `submitSecurityKey`, `startPasskeyLogin`, `submitPasskey`, `LoginStep.methods()`, `LoginStep.options()` and
+  `LoginOptions.passkeys()`.
 - `velode.identity.signed-out-page`, the path of the application a sign-out leaves the browser at.
 - The browser's user agent travels to Identity with its address, so Identity's audit trail describes the user's
   browser instead of the application's server.

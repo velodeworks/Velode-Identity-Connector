@@ -93,15 +93,24 @@ sends the browser nowhere.
 | `/login-flow/options` | — | `turnstileSiteKey` with `turnstileAction` and `secondFactorTurnstileAction` for the steps that require Turnstile; `providers` |
 | `/login-flow/start` | `email`, `turnstileToken`? | `next: EMAIL_CODE`, `flowId`, `flowSecret` |
 | `/login-flow/resend` | `flowId`, `flowSecret`, `turnstileToken`? | `next: EMAIL_CODE` |
-| `/login-flow/email-code` | `flowId`, `flowSecret`, `code` | `next: TOTP`, or `next: DONE` with a session |
+| `/login-flow/email-code` | `flowId`, `flowSecret`, `code` | `next: TOTP` or `SECURITY_KEY` with `methods`, or `next: DONE` with a session |
 | `/login-flow/totp` | `flowId`, `flowSecret`, `code`, `turnstileToken`? | `next: DONE` with a session |
+| `/login-flow/security-key-options` | `flowId`, `flowSecret` | `next: SECURITY_KEY`, `options` |
+| `/login-flow/security-key` | `flowId`, `flowSecret`, `credential`, `turnstileToken`? | `next: DONE` with a session |
+| `/login-flow/passkey-options` | — | `next: PASSKEY`, `flowId`, `flowSecret`, `options` |
+| `/login-flow/passkey` | `flowId`, `flowSecret`, `credential` | `next: DONE` with a session |
 | `/login-flow/oauth-start` | `provider`, `redirectUri`, `turnstileToken`? | `next: OAUTH_REDIRECT`, `flowId`, `flowSecret`, `authorizationUrl` |
-| `/login-flow/oauth-callback` | `flowId`, `flowSecret`, `state`?, `code`?, `error`?, `iss`? | `next: TOTP`, or `next: DONE` with a session |
+| `/login-flow/oauth-callback` | `flowId`, `flowSecret`, `state`?, `code`?, `error`?, `iss`? | `next: TOTP` or `SECURITY_KEY` with `methods`, or `next: DONE` with a session |
 
 Every step but `options` also carries `clientAddress`, the browser's address, to which Identity applies its limits
 and lockouts, and `userAgent`, what the browser calls itself (512 characters at most), which Identity records with
 the address. A session is `userId`, `email`, `sessionToken` and `expiresAt` (ISO-8601). `start` answers
-`EMAIL_CODE` whether or not the address has an account. Error codes include `INVALID_CODE`, `TURNSTILE_REJECTED`, `VALIDATION_ERROR`, `ACCESS_DENIED`,
+`EMAIL_CODE` whether or not the address has an account. `methods` are the second factors the account can give on
+the application's page, `TOTP`, `SECURITY_KEY` or both, and `next` the one to ask for first; an Identity that names
+none offers only the one in `next`. `options` is the JSON text of a WebAuthn
+`PublicKeyCredentialRequestOptionsJSON` and `credential` the JSON text of the browser's answer; the connector
+passes both through unread. `/login-flow/options` also answers `passkeys`, whether the page may offer a passkey
+sign-in. Error codes include `INVALID_CODE`, `TURNSTILE_REJECTED`, `VALIDATION_ERROR`, `ACCESS_DENIED`,
 `LOCKED` and `RATE_LIMITED`.
 
 ### Provider Sign-In

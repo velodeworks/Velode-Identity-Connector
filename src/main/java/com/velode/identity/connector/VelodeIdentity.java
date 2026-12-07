@@ -281,7 +281,8 @@ public class VelodeIdentity {
             .map(response -> new LoginOptions(response.text("turnstileSiteKey"), response.text("turnstileAction"),
                 response.text("secondFactorTurnstileAction"),
                 // An older Identity names no providers; a name that is not a registration id is not one it uses.
-                response.texts("providers").stream().filter(name -> PROVIDER.matcher(name).matches()).toList()));
+                response.texts("providers").stream().filter(name -> PROVIDER.matcher(name).matches()).toList(),
+                Boolean.parseBoolean(response.text("passkeys"))));
     }
 
     /**
@@ -397,6 +398,41 @@ public class VelodeIdentity {
             "code", code, "turnstileToken", turnstileToken)));
     }
 
+    /**
+     * Asks for what the browser needs to sign with one of the account's security keys, as the second factor of a
+     * flow whose {@link LoginStep#methods()} include {@code SECURITY_KEY}. Answers {@code SECURITY_KEY} with
+     * {@link LoginStep#options()}; asking again replaces them.
+     */
+    public LoginStep securityKeyOptions(LoginFlow flow, Browser browser) {
+        return loginStep("/login-flow/security-key-options", flow, browser.describe(fields()));
+    }
+
+    /**
+     * Submits what the security key signed. One that is not accepted fails with {@code INVALID_CREDENTIAL} and
+     * counts as a wrong authenticator code does, so the same Turnstile token is asked for after some failures.
+     *
+     * @param credential the browser's credential for the options, as JSON text
+     * @param turnstileToken that token, or null while Identity has not asked for one
+     */
+    public LoginStep submitSecurityKey(LoginFlow flow, String credential, Browser browser, String turnstileToken) {
+        return loginStep("/login-flow/security-key", flow, browser.describe(fields(
+            "credential", credential, "turnstileToken", turnstileToken)));
+    }
+
+    /**
+     * Starts a passkey sign-in, when {@link LoginOptions#passkeys()} says the page may offer one. Answers
+     * {@code PASSKEY} with a flow to keep server-side and {@link LoginStep#options()}; fails with
+     * {@code PASSKEYS_UNAVAILABLE} for an application outside the organization's application domains.
+     */
+    public LoginStep startPasskeyLogin(Browser browser) {
+        return loginStep("/login-flow/passkey-options", null, browser.describe(fields()));
+    }
+
+    /** Submits what the passkey signed; answers {@code DONE}, or fails with {@code INVALID_CREDENTIAL}. */
+    public LoginStep submitPasskey(LoginFlow flow, String credential, Browser browser) {
+        return loginStep("/login-flow/passkey", flow, browser.describe(fields("credential", credential)));
+    }
+
     private LoginStep loginStep(String path, LoginFlow flow, Map<String, String> fields) {
         if (flow != null) {
             fields.put("flowId", flow.id().toString());
@@ -413,11 +449,23 @@ public class VelodeIdentity {
         Optional<LoginStep> step = switch (String.valueOf(response.text("next"))) {
             case "EMAIL_CODE" -> continued(response, flow)
                 .map(next -> new LoginStep(LoginStep.Next.EMAIL_CODE, next, null, null));
-            case "TOTP" -> Optional.ofNullable(flow).map(next -> new LoginStep(LoginStep.Next.TOTP, next, null, null));
+            case "TOTP" -> secondFactor(LoginStep.Next.TOTP, flow, response);
+            case "SECURITY_KEY" -> secondFactor(LoginStep.Next.SECURITY_KEY, flow, response);
+            case "PASSKEY" -> continued(response, null)
+                .filter(started -> response.text("options") != null)
+                .map(started -> new LoginStep(LoginStep.Next.PASSKEY, started, null, null, List.of(), response.text("options")));
             case "DONE" -> session(response).map(this::confirmed);
             default -> Optional.empty();
         };
         return step.orElseGet(() -> LoginStep.failed(LoginStep.LOGIN_FAILED));
+    }
+
+    /** The flow goes on with the account's second factor: the one to ask for first and those it can give. */
+    private static Optional<LoginStep> secondFactor(LoginStep.Next next, LoginFlow flow, Response response) {
+        List<String> methods = response.texts("methods").stream().filter(LoginStep.METHODS::contains).toList();
+        return Optional.ofNullable(flow).map(current -> new LoginStep(
+            // An Identity before security keys on an application's page names none: the one it asks for is the only one.
+            next, current, null, null, methods.isEmpty() ? List.of(next.name()) : methods, response.text("options")));
     }
 
     /** The flow Identity started, or the one in progress when it did not name a new one. */
@@ -561,9 +609,11 @@ public class VelodeIdentity {
      *     wrong second-factor codes, or null when it never asks
      * @param providers registration ids of the providers, such as {@code google}, the page may offer through
      *     {@link VelodeIdentity#startOAuthLogin}; empty when there are none or Identity does not offer them
+     * @param passkeys whether the page may offer passkey sign-in through {@link VelodeIdentity#startPasskeyLogin}
      */
     public record LoginOptions(
-        String turnstileSiteKey, String turnstileAction, String secondFactorTurnstileAction, List<String> providers
+        String turnstileSiteKey, String turnstileAction, String secondFactorTurnstileAction, List<String> providers,
+        boolean passkeys
     ) {
 
         public LoginOptions {
@@ -614,9 +664,28 @@ public class VelodeIdentity {
      *
      * @param flow the flow to continue, until {@code DONE}
      * @param session the user's session in this application, once {@code DONE}
-     * @param error Identity's error code, such as {@code INVALID_CODE}, {@code LOCKED} or {@code RATE_LIMITED}
+     * @param error Identity's error code, such as {@code INVALID_CODE}, {@code INVALID_CREDENTIAL}, {@code LOCKED} or
+     *     {@code RATE_LIMITED}
+     * @param methods the second factors the account can give on this page, {@code TOTP}, {@code SECURITY_KEY} or
+     *     both, when the next step is one of them; otherwise empty
+     * @param options what the browser's {@code navigator.credentials.get} needs, as the JSON text of a
+     *     {@code PublicKeyCredentialRequestOptionsJSON}, when a step asked for it; otherwise null
      */
-    public record LoginStep(Next next, LoginFlow flow, IdentitySession session, String error) {
+    public record LoginStep(
+        Next next, LoginFlow flow, IdentitySession session, String error, List<String> methods, String options
+    ) {
+
+        /** The second factors a page can ask for. */
+        static final List<String> METHODS = List.of(Next.TOTP.name(), Next.SECURITY_KEY.name());
+
+        public LoginStep {
+            methods = methods == null ? List.of() : List.copyOf(methods);
+        }
+
+        /** A step with no second factor to choose and nothing for the browser to sign. */
+        public LoginStep(Next next, LoginFlow flow, IdentitySession session, String error) {
+            this(next, flow, session, error, List.of(), null);
+        }
 
         /** This application is not connected yet, so Identity cannot be asked. */
         public static final String NOT_CONNECTED = "NOT_CONNECTED";
@@ -636,6 +705,10 @@ public class VelodeIdentity {
         public enum Next {
             EMAIL_CODE,
             TOTP,
+            /** One of the account's security keys must sign, as its second factor. */
+            SECURITY_KEY,
+            /** A passkey sign-in started: the browser signs its options. */
+            PASSKEY,
             DONE
         }
     }
@@ -644,7 +717,7 @@ public class VelodeIdentity {
      * The second factors of a user.
      *
      * @param authenticator whether the user signs in with an authenticator app code
-     * @param securityKeys whether the user has security keys, which they manage on Identity's own pages
+     * @param securityKeys whether the user has security keys
      */
     public record SecondFactor(boolean authenticator, boolean securityKeys) {
     }

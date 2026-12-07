@@ -88,11 +88,15 @@ is the only thing that talks to Identity. Requires Identity with the `login-flow
 
 | Request | Body | Success |
 | --- | --- | --- |
-| `GET /velode-identity/flow/options` | — | `{"turnstileSiteKey", "turnstileAction"?, "secondFactorTurnstileAction"?}` when Turnstile is required, and `"providers"` |
+| `GET /velode-identity/flow/options` | — | `{"turnstileSiteKey", "turnstileAction"?, "secondFactorTurnstileAction"?}` when Turnstile is required, `"providers"` and `"passkeys"` |
 | `POST /velode-identity/flow/start` | `{"email", "turnstileToken"?}` | `{"next":"EMAIL_CODE"}` |
 | `POST /velode-identity/flow/resend` | `{"turnstileToken"?}` | `{"next":"EMAIL_CODE"}` |
-| `POST /velode-identity/flow/code` | `{"code"}` | `{"next":"TOTP"}` or `{"next":"DONE"}` |
+| `POST /velode-identity/flow/code` | `{"code"}` | `{"next":"DONE"}`, or `{"next":"TOTP"\|"SECURITY_KEY","methods":[…]}` |
 | `POST /velode-identity/flow/totp` | `{"code", "turnstileToken"?}` | `{"next":"DONE"}` |
+| `POST /velode-identity/flow/security-key-options` | `{}` | `{"next":"SECURITY_KEY","options"}` |
+| `POST /velode-identity/flow/security-key` | `{"credential", "turnstileToken"?}` | `{"next":"DONE"}` |
+| `POST /velode-identity/flow/passkey-options` | `{}` | `{"next":"PASSKEY","options"}` |
+| `POST /velode-identity/flow/passkey` | `{"credential"}` | `{"next":"DONE"}` |
 | `POST /velode-identity/flow/oauth-start` | `{"provider", "returnTo"?, "turnstileToken"?}` | `{"next":"REDIRECT","url"}`; see [provider buttons](#provider-buttons-on-your-own-page-headless) |
 
 ```js
@@ -129,6 +133,39 @@ name the application and have no magic link. Sign-ins are not shared with other 
 the same steps as `loginOptions`, `startLogin`, `resendLoginCode`, `submitLoginCode` and `submitAuthenticatorCode`
 for applications that keep the flow themselves; each takes the browser the request serves, `Browser.of(request)`.
 
+### Security Keys And Passkeys
+
+An account with a second factor answers `methods` with the code step: `["TOTP"]`, `["SECURITY_KEY"]` or both, and
+`next` names the one to ask for first. For a security key, and for "Sign in with a passkey" when `options` answers
+`"passkeys": true`, load the script the connector serves from the application's own origin:
+
+```html
+<script src="/velode-identity/webauthn.js"></script>
+```
+
+```js
+if (VelodeIdentityKeys.supported()) {
+  const answer = await VelodeIdentityKeys.securityKey(turnstileToken); // the second factor of the flow in progress
+  // or: const answer = await VelodeIdentityKeys.passkey();           // a sign-in of its own, no email first
+  if (answer.next === "DONE") location.assign(returnTo); // else show answer.error
+}
+```
+
+Each call asks the connector for the options, lets the browser sign them and hands the signature back.
+`answer.error` is one of the step's codes, `INVALID_CREDENTIAL` (the key was not accepted; as a second factor it
+counts as a wrong authenticator code does), `PASSKEYS_UNAVAILABLE`, `CANCELLED` (the user closed the browser's
+dialog) or `UNSUPPORTED` (the browser cannot use keys). A page that calls the browser itself uses the four steps of
+the table: `options` is the JSON text of a `PublicKeyCredentialRequestOptionsJSON` and `credential` the JSON text of
+the browser's answer, 32 KB at most. The script is the same for every user, is cached for an hour and needs only
+`script-src 'self'` in a content security policy.
+
+A key signs for the organization's application domain the application lives under, the one set in the Identity
+panel, such as `example.com` for `app.example.com`: one key serves every application of the organization under
+that domain, and none outside it. Identity accepts a signature only from the application's exact
+`velode.identity.app-url`. `VelodeIdentity` offers `securityKeyOptions`, `submitSecurityKey`, `startPasskeyLogin`
+and `submitPasskey`, and `LoginStep.methods()` and `LoginStep.options()`, for applications that keep the flow
+themselves.
+
 ### Provider Buttons On Your Own Page (Headless)
 
 The same page can offer "Continue with Google" for the providers the organization has turned on, which `options`
@@ -156,8 +193,9 @@ a path of the application (`/` otherwise). The provider returns the browser to `
 which the connector serves and which answers `303`:
 
 - signed in: the session cookie is set and the browser goes to `returnTo`;
-- the account has an authenticator: to `{login-page}?step=totp&returnTo=…`, where the page sends the code to
-  `flow/totp` as for an email sign-in, with the same flow cookie;
+- the account has a second factor: to `{login-page}?step=totp&returnTo=…`, where the page sends the code to
+  `flow/totp` as for an email sign-in, with the same flow cookie, or to `{login-page}?step=security-key&returnTo=…`
+  when its only one there is a security key; `&methods=TOTP,SECURITY_KEY` is added when it can give either;
 - otherwise to `{login-page}?error=CODE`: `OAUTH_CANCELLED` (the user turned the provider down), `OAUTH_FAILED`,
   `UNKNOWN_EMAIL`, `UNVERIFIED_EMAIL`, `AMBIGUOUS_EMAIL`, `ACCESS_DENIED`, `LOCKED`, `RATE_LIMITED`, `NO_FLOW`
   (the sign-in expired after 20 minutes, was already used or started in another browser), `LOGIN_FAILED`, or
