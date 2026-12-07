@@ -93,7 +93,8 @@ public class VelodeIdentityAutoConfiguration {
         @Bean
         VelodeIdentityFilter velodeIdentityFilter(VelodeIdentity identity, VelodeIdentityProperties properties) {
             return new VelodeIdentityFilter(
-                identity, properties.appOrigin(), properties.loginPage(), properties.signedOutPage());
+                identity, properties.appOrigin(), properties.loginPage(), properties.signedOutPage(),
+                properties.ssoDomain());
         }
     }
 }

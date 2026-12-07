@@ -66,6 +66,11 @@ fragment, or the application does not start.
 `velode.identity.signed-out-page` is the path of the application a sign-out leaves the browser at (default `/`),
 under the same rules.
 
+`velode.identity.sso-domain` is the domain the application shares its sign-in under, such as `example.com` for
+`app.example.com`; see [one sign-in for applications under one domain](#one-sign-in-for-applications-under-one-domain).
+It must be the host of `velode.identity.app-url` or a parent domain of it, or the application does not start.
+Unset, the application shares nothing.
+
 `velode.identity.verification-cache-size` is how many sessions a replica remembers at once (default `100000`, about
 a hundred bytes each). When it is full the remembered sessions keep being answered from memory and the others are
 asked about on every call, so set it above the number of users at work on one replica.
@@ -218,6 +223,39 @@ application's own origin. With Spring Security, permit `GET /velode-identity/oau
 `/velode-identity/**` covers it); it needs no CSRF exclusion, and `/velode-identity/flow/**`, where `oauth-start`
 lives, is already excluded or sends the CSRF header. `VelodeIdentity` offers `startOAuthLogin` and
 `completeOAuthLogin`, and `LoginOptions.providers()`, for applications that keep the flow themselves.
+
+## One Sign-In For Applications Under One Domain
+
+Applications of one organization that live under one domain, such as `shop.example.com` and `office.example.com`,
+can share a sign-in: the user signs in to one and enters the others without signing in again. The browser never
+visits Identity. Each application opts in with the same setting, and the organization's application domains in the
+Identity panel must include the domain or a parent of it:
+
+```yaml
+velode:
+  identity:
+    sso-domain: example.com
+```
+
+- When a user signs in on the application's own page, the connector asks Identity to share that sign-in and keeps
+  its token in the `__Secure-velode_identity_sso` cookie of the domain: `HttpOnly`, `Secure`, `SameSite=Lax`. The
+  token is no session: no application accepts it as one.
+- An application that finds no session sends the browser to `GET /velode-identity/sso?returnTo=/calendar`. With a
+  shared sign-in in force the connector trades its token for a session of this application and answers `303` to
+  `returnTo`, a path of the application (`/` otherwise). Without one, or when Identity refuses it, it answers `303`
+  to `{login-page}?returnTo=…`, with `&error=ACCESS_DENIED` when this application does not admit the user. Send the
+  browser there from the routes that need a user, never from the sign-in page itself, so a failed attempt ends on
+  the sign-in page.
+- Signing out of any of the applications ends the shared sign-in and the sessions the others got from it. The
+  others notice within `velode.identity.verification-cache`.
+- A session obtained this way lasts no longer than the sign-in it came from, and counts as old as that sign-in
+  where Identity asks for a recent one.
+
+Each application still decides what its user may do, and Identity still applies each application's access policy:
+sharing a sign-in gives nobody access to an application that does not admit them. Applications under different
+registrable domains cannot share a sign-in, since no cookie reaches both. `VelodeIdentity` offers `shareSignIn` and
+`signInWithSharedSignIn` for applications that keep the session themselves. Read
+[the security notes](security.md#shared-sign-in) before turning it on.
 
 ## Two-Step Verification In Your Settings
 

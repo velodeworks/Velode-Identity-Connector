@@ -426,6 +426,50 @@ public class VelodeIdentity {
             "state", state, "code", code, "error", error, "iss", issuer)));
     }
 
+    /**
+     * Shares the sign-in a session just came from with the organization's other applications under
+     * {@code velode.identity.sso-domain}: the token to keep in a cookie of that domain. Empty when no domain is
+     * configured, and when Identity declines: the session is not fresh from a sign-in of its own, or the
+     * organization does not list the domain.
+     *
+     * @param browser the browser this request serves
+     */
+    public Optional<SharedSignIn> shareSignIn(IdentitySession session, Browser browser) {
+        if (properties.ssoDomain() == null || session == null) {
+            return Optional.empty();
+        }
+        return send("/login-flow/sso-start", browser.describe(fields(
+            "token", session.token(), "ssoDomain", properties.ssoDomain())))
+            .filter(response -> response.status() == 200)
+            .flatMap(response -> {
+                String token = response.text("ssoToken");
+                try {
+                    return token == null || !FLOW_SECRET.matcher(token).matches()
+                        ? Optional.<SharedSignIn>empty()
+                        : Optional.of(new SharedSignIn(token, Instant.parse(String.valueOf(response.text("expiresAt")))));
+                } catch (DateTimeParseException exception) {
+                    return Optional.empty();
+                }
+            });
+    }
+
+    /**
+     * Signs the browser in with the sign-in it shares with the organization's other applications under
+     * {@code velode.identity.sso-domain}. Identity answers {@code DONE} with a session of this application when the
+     * shared sign-in is in force and this application admits its user; {@code INVALID_SSO_SESSION} means the token
+     * is of no use any more and {@code ACCESS_DENIED} that this application does not admit the user.
+     *
+     * @param ssoToken the token {@link #shareSignIn} answered in another application, as the browser's cookie holds it
+     * @param browser the browser this request serves
+     */
+    public LoginStep signInWithSharedSignIn(String ssoToken, Browser browser) {
+        if (properties.ssoDomain() == null || ssoToken == null || !FLOW_SECRET.matcher(ssoToken).matches()) {
+            return LoginStep.failed(LoginStep.INVALID_SSO_SESSION);
+        }
+        return loginStep("/login-flow/sso", null, browser.describe(fields(
+            "ssoToken", ssoToken, "ssoDomain", properties.ssoDomain())));
+    }
+
     /** The provider's page receives the user's sign-in, so it is only followed over HTTPS. */
     private static boolean https(String address) {
         if (address == null) {
@@ -779,6 +823,9 @@ public class VelodeIdentity {
         /** Identity gave no usable answer, or did not confirm the session it issued. */
         public static final String LOGIN_FAILED = "LOGIN_FAILED";
 
+        /** The shared sign-in the browser holds is of no use any more: it ended, or was never one. */
+        public static final String INVALID_SSO_SESSION = "INVALID_SSO_SESSION";
+
         static LoginStep failed(String error) {
             return new LoginStep(null, null, null, error);
         }
@@ -806,6 +853,20 @@ public class VelodeIdentity {
      * @param securityKeys whether the user has security keys
      */
     public record SecondFactor(boolean authenticator, boolean securityKeys) {
+    }
+
+    /**
+     * A sign-in the organization's applications under one domain share.
+     *
+     * @param token what the browser's cookie of that domain holds; it is no session of any application
+     * @param expiresAt when the sign-in ends
+     */
+    public record SharedSignIn(String token, Instant expiresAt) {
+
+        @Override
+        public String toString() {
+            return "SharedSignIn[expiresAt=" + expiresAt + "]";
+        }
     }
 
     /**

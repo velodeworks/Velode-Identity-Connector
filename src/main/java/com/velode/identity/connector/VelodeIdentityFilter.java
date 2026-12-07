@@ -42,6 +42,9 @@ import org.springframework.boot.json.JsonParseException;
 class VelodeIdentityFilter extends HttpFilter {
 
     static final String LOGOUT_PATH = "/velode-identity/logout";
+    static final String SSO_PATH = "/velode-identity/sso";
+    /** The prefix makes browsers keep it only when it is Secure, whoever under the domain tries to set it. */
+    static final String SSO_COOKIE = "__Secure-velode_identity_sso";
 
     private static final long serialVersionUID = 1L;
     private static final String RETURN_PARAMETER = "returnTo";
@@ -89,16 +92,26 @@ class VelodeIdentityFilter extends HttpFilter {
     private final String appOrigin;
     private final String loginPage;
     private final String signedOutPage;
+    private final String ssoDomain;
+
+    VelodeIdentityFilter(VelodeIdentity identity, String appOrigin, String loginPage, String signedOutPage) {
+        this(identity, appOrigin, loginPage, signedOutPage, null);
+    }
 
     /**
      * @param loginPage path of the application's own sign-in page, as {@code velode.identity.login-page} gives it
      * @param signedOutPage path a sign-out leaves the browser at, as {@code velode.identity.signed-out-page} gives it
+     * @param ssoDomain domain the application shares its sign-in under, as {@code velode.identity.sso-domain} gives
+     *     it, or null when it shares none
      */
-    VelodeIdentityFilter(VelodeIdentity identity, String appOrigin, String loginPage, String signedOutPage) {
+    VelodeIdentityFilter(
+        VelodeIdentity identity, String appOrigin, String loginPage, String signedOutPage, String ssoDomain
+    ) {
         this.identity = identity;
         this.appOrigin = appOrigin;
         this.loginPage = loginPage;
         this.signedOutPage = signedOutPage;
+        this.ssoDomain = ssoDomain;
     }
 
     @Override
@@ -109,6 +122,7 @@ class VelodeIdentityFilter extends HttpFilter {
             case VelodeIdentity.OAUTH_CALLBACK_PATH -> oauthCallback(request, response);
             case WEBAUTHN_SCRIPT_PATH -> webAuthnScript(request, response);
             case LOGOUT_PATH -> logout(request, response);
+            case SSO_PATH -> sso(request, response);
             default -> {
                 if (path.startsWith(FLOW_PATH)) {
                     flow(path.substring(FLOW_PATH.length()), request, response);
@@ -254,7 +268,7 @@ class VelodeIdentityFilter extends HttpFilter {
         String returnTo = flow.get().returnTo();
         switch (step.next()) {
             case DONE -> {
-                signedIn(step.session(), request, response);
+                signedIn(step.session(), request, response, true);
                 seeOther(response, request.getContextPath() + returnTo);
             }
             case TOTP, SECURITY_KEY -> {
@@ -511,7 +525,7 @@ class VelodeIdentityFilter extends HttpFilter {
             return;
         }
         if (step.next() == LoginStep.Next.DONE) {
-            signedIn(step.session(), request, response);
+            signedIn(step.session(), request, response, true);
         } else {
             response.addCookie(cookie(FLOW_COOKIE, new FlowCookie(step.flow(), null, null).value(), FLOW_TTL, request));
         }
@@ -546,11 +560,83 @@ class VelodeIdentityFilter extends HttpFilter {
         }
     }
 
-    /** The user's session goes in its cookie and the flow that led to it ends. */
-    private static void signedIn(IdentitySession session, HttpServletRequest request, HttpServletResponse response) {
+    /**
+     * The user's session goes in its cookie and the flow that led to it ends.
+     *
+     * @param share whether the user just signed in here, so that the sign-in may be shared under
+     *     {@code velode.identity.sso-domain}; a session that came from a shared sign-in starts no other
+     */
+    private void signedIn(
+        IdentitySession session, HttpServletRequest request, HttpServletResponse response, boolean share
+    ) {
         Duration lifetime = Duration.between(Instant.now(), session.expiresAt());
         response.addCookie(cookie(VelodeIdentity.SESSION_COOKIE, session.token(), lifetime, request));
         response.addCookie(cookie(FLOW_COOKIE, "", Duration.ZERO, request));
+        if (!share || ssoDomain == null) {
+            return;
+        }
+        try {
+            identity.shareSignIn(session, Browser.of(request)).ifPresent(shared -> response.addCookie(
+                ssoCookie(shared.token(), Duration.between(Instant.now(), shared.expiresAt()))));
+        } catch (IdentityUnavailableException exception) {
+            // The user is signed in to this application all the same; the others ask for their own sign-in.
+        }
+    }
+
+    /**
+     * Signs the browser in with the sign-in it shares under {@code velode.identity.sso-domain}, when it holds one,
+     * and sends it on to {@code returnTo}; otherwise to the application's sign-in page, which goes on from there.
+     * The application sends a browser here when it has no session, once: this address never leads back to itself.
+     * Another site that sends a browser here signs its user in as themselves, which is what the cookie is for.
+     */
+    private void sso(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        response.setHeader("Cache-Control", "no-store");
+        if (!"GET".equals(request.getMethod())) {
+            response.setHeader("Allow", "GET");
+            response.sendError(HttpServletResponse.SC_METHOD_NOT_ALLOWED, "A shared sign-in is used with a GET");
+            return;
+        }
+        String asked = localPath(request.getParameter(RETURN_PARAMETER));
+        String returnTo = asked.length() > MAX_RETURN_TO_LENGTH ? HOME : asked;
+        String error = null;
+        try {
+            if (identity.currentUser(request).isPresent()) {
+                seeOther(response, request.getContextPath() + returnTo);
+                return;
+            }
+            String token = cookieValue(request, SSO_COOKIE);
+            if (ssoDomain != null && !token.isEmpty()) {
+                LoginStep step = identity.signInWithSharedSignIn(token, Browser.of(request));
+                if (!step.failed() && step.next() == LoginStep.Next.DONE) {
+                    signedIn(step.session(), request, response, false);
+                    seeOther(response, request.getContextPath() + returnTo);
+                    return;
+                }
+                if (LoginStep.INVALID_SSO_SESSION.equals(step.error())) {
+                    // The shared sign-in ended; the cookie would only be refused again.
+                    response.addCookie(ssoCookie("", Duration.ZERO));
+                } else if ("ACCESS_DENIED".equals(step.error())) {
+                    error = step.error();
+                }
+            }
+        } catch (IdentityUnavailableException exception) {
+            // The sign-in page tells the user when Identity cannot be reached.
+        }
+        seeOther(response, request.getContextPath() + loginPage
+            + "?" + RETURN_PARAMETER + "=" + URLEncoder.encode(returnTo, StandardCharsets.UTF_8)
+            + (error == null ? "" : "&error=" + error));
+    }
+
+    /** Every application under the domain reads it, so it is for the whole domain; scripts never read it. */
+    private Cookie ssoCookie(String value, Duration lifetime) {
+        Cookie cookie = new Cookie(SSO_COOKIE, value);
+        cookie.setHttpOnly(true);
+        cookie.setSecure(true);
+        cookie.setDomain(ssoDomain);
+        cookie.setPath("/");
+        cookie.setMaxAge((int) Math.max(0, lifetime.toSeconds()));
+        cookie.setAttribute("SameSite", "Lax");
+        return cookie;
     }
 
     private static int status(String error) {
@@ -646,6 +732,10 @@ class VelodeIdentityFilter extends HttpFilter {
             }
         }
         response.addCookie(cookie(VelodeIdentity.SESSION_COOKIE, "", Duration.ZERO, request));
+        if (ssoDomain != null) {
+            // Identity ended the shared sign-in with the session; without its cookie no application tries it again.
+            response.addCookie(ssoCookie("", Duration.ZERO));
+        }
         seeOther(response, request.getContextPath() + signedOutPage);
     }
 

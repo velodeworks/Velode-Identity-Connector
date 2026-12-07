@@ -101,6 +101,8 @@ sends the browser nowhere.
 | `/login-flow/passkey` | `flowId`, `flowSecret`, `credential` | `next: DONE` with a session |
 | `/login-flow/oauth-start` | `provider`, `redirectUri`, `turnstileToken`? | `next: OAUTH_REDIRECT`, `flowId`, `flowSecret`, `authorizationUrl` |
 | `/login-flow/oauth-callback` | `flowId`, `flowSecret`, `state`?, `code`?, `error`?, `iss`? | `next: TOTP` or `SECURITY_KEY` with `methods`, or `next: DONE` with a session |
+| `/login-flow/sso-start` | `token`, `ssoDomain` | `ssoToken`, `expiresAt` |
+| `/login-flow/sso` | `ssoToken`, `ssoDomain` | `next: DONE` with a session |
 
 Every step but `options` also carries `clientAddress`, the browser's address, to which Identity applies its limits
 and lockouts, and `userAgent`, what the browser calls itself (512 characters at most), which Identity records with
@@ -112,6 +114,16 @@ none offers only the one in `next`. `options` is the JSON text of a WebAuthn
 passes both through unread. `/login-flow/options` also answers `passkeys`, whether the page may offer a passkey
 sign-in. Error codes include `INVALID_CODE`, `TURNSTILE_REJECTED`, `VALIDATION_ERROR`, `ACCESS_DENIED`,
 `LOCKED` and `RATE_LIMITED`.
+
+### Shared Sign-In
+
+With `velode.identity.sso-domain` set, the connector posts the token of a `DONE` session to `sso-start` right after
+the sign-in. Identity shares only a session fresh from a sign-in of its own, under a domain the application lives
+under and the organization lists, and answers `400 SSO_UNAVAILABLE` otherwise, which the connector ignores: the
+user is signed in to the application all the same. `sso` trades the token the domain's cookie holds for a session
+of this application; `401 INVALID_SSO_SESSION` means the shared sign-in is over, and the connector drops the
+cookie, and `403 ACCESS_DENIED` that this application does not admit its user. `/session/revoke` on any session
+that shares the sign-in ends it and the sessions of the other applications that came from it.
 
 ### Provider Sign-In
 
