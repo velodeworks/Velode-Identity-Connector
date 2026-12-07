@@ -3,6 +3,7 @@ package com.velode.identity.connector;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.velode.identity.connector.ConnectionManager.Connection;
+import com.velode.identity.connector.VelodeIdentity.Browser;
 import com.velode.identity.connector.VelodeIdentity.LoginFlow;
 import com.velode.identity.connector.VelodeIdentity.LoginOptions;
 import com.velode.identity.connector.VelodeIdentity.LoginStep;
@@ -57,7 +58,9 @@ class VelodeIdentityTest {
     private static final Instant NOW = Instant.parse("2026-10-12T10:00:00Z");
     private static final String FLOW_ID = "0f6d3c52-3b7e-4a51-9a59-6a2f1c3b8d10";
     private static final String FLOW_SECRET = "F".repeat(43);
-    private static final String BROWSER = "198.51.100.7";
+    private static final String BROWSER_ADDRESS = "198.51.100.7";
+    private static final String USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+    private static final Browser BROWSER = new Browser(BROWSER_ADDRESS, USER_AGENT);
     private static final String INVITATION = "I".repeat(43);
     private static final UUID SETUP_ID = UUID.fromString("0b6f1e2d-3c4a-4b5c-8d9e-0f1a2b3c4d5e");
     private static final String MANUAL_KEY = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
@@ -67,13 +70,22 @@ class VelodeIdentityTest {
     private final Set<String> invitations = new HashSet<>(Set.of(INVITATION));
     private final Set<String> pendingKeys = new HashSet<>();
     private final List<String> requests = new ArrayList<>();
+    /** The path of each call in {@link #requests}, below the organization's API address. */
+    private final List<String> paths = new ArrayList<>();
     private final MemoryStore store = new MemoryStore();
     private final java.util.concurrent.atomic.AtomicInteger discoveries = new java.util.concurrent.atomic.AtomicInteger();
     private volatile String toldAddresses;
+    /** What an Identity that still passes the browser by its own sign-out names in its answer to a revocation. */
     private volatile String signOutUrl;
+    /** The second-factor Turnstile action Identity names in its options, when it asks for one. */
+    private volatile String secondFactorTurnstileAction;
+    /** Whether starting a sign-in requires Turnstile, as it does unless the organization only asks for it later. */
+    private volatile boolean startTurnstile = true;
     private volatile String approvedKey;
     private volatile boolean sessionEnded;
     private volatile boolean identityBusy;
+    /** Whether calls to Identity end without an answer. */
+    private volatile boolean outOfReach;
     /** Whether Identity has the login-flow steps of a provider sign-in, as one before them does not. */
     private volatile boolean providerSignIn;
     private volatile CountDownLatch verificationArrived;
@@ -104,34 +116,131 @@ class VelodeIdentityTest {
     void should_AskIdentityOnceWhereTheOrganizationIsAndRefuseAnotherHost() {
         int before = discoveries.get();
         IdentityClient client = new IdentityClient(properties().url());
-        client.loginUrl();
-        client.loginUrl();
+        client.post("/verify", "key", java.util.Map.of("token", "valid-token"));
         client.post("/verify", "key", java.util.Map.of("token", "valid-token"));
         assertThat(discoveries.get() - before).isEqualTo(1);
+        assertThat(paths).containsExactly("/verify", "/verify");
 
-        toldAddresses = "{\"success\":true,\"data\":{\"organizationId\":\"" + ORGANIZATION
-            + "\",\"loginUrl\":\"http://localhost:" + identity.getAddress().getPort() + "/sign-in\","
-            + "\"apiUrl\":\"https://elsewhere.example/api/organizations/" + ORGANIZATION + "\"}}";
+        toldAddresses = addresses(ORGANIZATION, "https://elsewhere.example/api/organizations/" + ORGANIZATION, null);
         IdentityClient misled = new IdentityClient(properties().url());
 
-        assertThatThrownBy(misled::loginUrl).isInstanceOf(IdentityUnavailableException.class);
         assertThatThrownBy(() -> misled.post("/verify", "key", java.util.Map.of("token", "valid-token")))
-            .isInstanceOf(IdentityUnavailableException.class);
+            .isInstanceOf(IdentityUnavailableException.class)
+            .hasMessageContaining("velode.identity.url");
+        assertThat(paths).hasSize(2);
     }
 
-    /** An account whose only second factor is a security key finishes on Identity's own page. */
+    /**
+     * No browser goes to Identity, so the connector needs only where its own calls go: a document that names no
+     * sign-in page is complete, and one an earlier Identity still names is not looked at, wherever it points.
+     */
     @Test
-    void should_SendTheUserToIdentitysPage_when_TheAccountFinishesSigningInThere() {
-        connections.maintain();
-        approve();
-        connections.maintain();
-        VelodeIdentity.LoginFlow flow = velodeIdentity.startLogin("user@velode.io", BROWSER, null).flow();
+    void should_NeedOnlyTheApiAddress_when_IdentitySaysWhereTheOrganizationIs() {
+        String apiUrl = host() + "/api/organizations/" + ORGANIZATION;
+        for (String loginUrl : new String[] {
+            null, host() + "/sign-in", "https://elsewhere.example/sign-in", "https://user@elsewhere.example/sign-in?x=1#y",
+            "not an address"
+        }) {
+            toldAddresses = addresses(ORGANIZATION, apiUrl, loginUrl);
+            int sent = paths.size();
 
-        VelodeIdentity.LoginStep step = velodeIdentity.submitLoginCode(flow, "55555555", BROWSER);
+            IdentityClient.Response answered = new IdentityClient(properties().url())
+                .post("/verify", "key", java.util.Map.of("token", "valid-token"));
 
-        assertThat(step.failed()).isFalse();
-        assertThat(step.next()).isEqualTo(VelodeIdentity.LoginStep.Next.HOSTED_LOGIN);
+            assertThat(answered.status()).as(String.valueOf(loginUrl)).isEqualTo(401);
+            assertThat(paths).as(String.valueOf(loginUrl)).hasSize(sent + 1).last().isEqualTo("/verify");
+        }
+
+        // The address spells the organization as the panel shows it; Identity may spell it in another case.
+        toldAddresses = addresses(ORGANIZATION.toUpperCase(java.util.Locale.ROOT), apiUrl, null);
+        assertThat(new IdentityClient(properties().url()).post("/verify", "key", java.util.Map.of("token", "valid-token"))
+            .status()).isEqualTo(401);
+    }
+
+    /** The connection key and session tokens travel to the API address, so nothing but Identity's own host is one. */
+    @Test
+    void should_RefuseTheApiAddress_when_ItIsNotOnIdentitysHostOrNamesAnotherOrganization() {
+        String path = "/api/organizations/" + ORGANIZATION;
+        int port = identity.getAddress().getPort();
+        List<String> refused = new ArrayList<>();
+        for (String apiUrl : new String[] {
+            "https://elsewhere.example" + path,
+            "http://localhost.elsewhere.example:" + port + path,
+            "http://localhost:" + (port == 65535 ? port - 1 : port + 1) + path,
+            "http://localhost" + path,
+            "https://localhost:" + port + path,
+            host() + path + "?next=https://elsewhere.example",
+            host() + path + "?",
+            host() + path + "#fragment",
+            "http://user@localhost:" + port + path,
+            "http://user:password@localhost:" + port + path,
+            "//localhost:" + port + path,
+            path,
+            "not an address",
+            ""
+        }) {
+            refused.add(addresses(ORGANIZATION, apiUrl, host() + "/sign-in"));
+        }
+        // No API address at all, another organization, or none named.
+        refused.add(addresses(ORGANIZATION, null, host() + "/sign-in"));
+        refused.add(addresses("0b6f1e2d-3c4a-4b5c-8d9e-0f1a2b3c4d5e", host() + path, null));
+        refused.add(addresses(ORGANIZATION + "0", host() + path, null));
+        refused.add(addresses(null, host() + path, null));
+
+        for (String told : refused) {
+            toldAddresses = told;
+            IdentityClient misled = new IdentityClient(properties().url());
+
+            assertThatThrownBy(() -> misled.post("/verify", "key", java.util.Map.of("token", "valid-token")))
+                .as(told)
+                .isInstanceOf(IdentityUnavailableException.class)
+                .hasMessageContaining("velode.identity.url");
+        }
+        assertThat(paths).isEmpty();
+    }
+
+    /**
+     * The browser is never sent to Identity, so a sign-in that an Identity before the security-key steps would
+     * finish on its own page fails here, on the page's steps and on a provider's return alike.
+     */
+    @Test
+    void should_FailTheSignIn_when_IdentityWouldFinishItOnItsOwnPage() throws Exception {
+        providerSignIn = true;
+        connect();
+        assertThat(LoginStep.Next.values()).extracting(Enum::name).containsExactly("EMAIL_CODE", "TOTP", "DONE");
+        LoginFlow flow = velodeIdentity.startLogin("user@velode.io", BROWSER, null).flow();
+
+        LoginStep step = velodeIdentity.submitLoginCode(flow, "55555555", BROWSER);
+
+        assertThat(step.failed()).isTrue();
+        assertThat(step.error()).isEqualTo(LoginStep.LOGIN_FAILED);
+        assertThat(step.next()).isNull();
         assertThat(step.session()).isNull();
+        OAuthStart started = velodeIdentity.startOAuthLogin("google", BROWSER, null);
+        LoginStep returned = velodeIdentity.completeOAuthLogin(started.flow(), OAUTH_STATE, "hosted-code", null, null, BROWSER);
+        assertThat(returned.failed()).isTrue();
+        assertThat(returned.error()).isEqualTo(LoginStep.LOGIN_FAILED);
+
+        VelodeIdentityFilter filter = filter();
+        Cookie emailFlow = flow(filter, "POST", "start", "{\"email\":\"user@velode.io\"}", null)
+            .getCookie("velode_identity_flow");
+        MockHttpServletResponse code = flow(filter, "POST", "code", "{\"code\":\"55555555\"}", emailFlow);
+        assertThat(code.getStatus()).isEqualTo(503);
+        assertThat(code.getContentAsString()).isEqualTo("{\"error\":\"LOGIN_FAILED\"}");
+        assertThat(code.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(code.getHeader("Location")).isNull();
+
+        Cookie providerFlow = flow(filter, "POST", "oauth-start", "{\"provider\":\"google\",\"returnTo\":\"/calendar\"}", null)
+            .getCookie("velode_identity_flow");
+        MockHttpServletRequest callback = new MockHttpServletRequest("GET", VelodeIdentity.OAUTH_CALLBACK_PATH);
+        callback.setCookies(providerFlow);
+        callback.setParameter("state", OAUTH_STATE);
+        callback.setParameter("code", "hosted-code");
+        MockHttpServletResponse failed = send(filter, callback);
+        assertThat(failed.getStatus()).isEqualTo(303);
+        assertThat(failed.getHeader("Location")).isEqualTo("/login?error=LOGIN_FAILED");
+        assertThat(failed.getCookie("velode_identity_flow").getMaxAge()).isZero();
+        assertThat(failed.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
     }
 
     /**
@@ -153,7 +262,7 @@ class VelodeIdentityTest {
         assertThat(velodeIdentity.secondFactor(signedIn).secondFactor())
             .isEqualTo(new VelodeIdentity.SecondFactor(false, true));
 
-        VelodeIdentity.AuthenticatorSetup setup = velodeIdentity.startAuthenticatorSetup(signedIn, BROWSER).setup();
+        VelodeIdentity.AuthenticatorSetup setup = velodeIdentity.startAuthenticatorSetup(signedIn).setup();
         assertThat(setup.id()).isEqualTo(SETUP_ID);
         assertThat(setup.manualKey()).isEqualTo(MANUAL_KEY);
         assertThat(setup.qrDataUri()).startsWith("data:image/png");
@@ -168,23 +277,152 @@ class VelodeIdentityTest {
         assertThat(velodeIdentity.secondFactor(forged).error()).isEqualTo("INVALID_SESSION");
     }
 
-    /** A sign-out ends the session at Identity at once; where the browser goes next is believed only on Identity's host. */
+    /**
+     * Identity counts wrong codes against the user's browser and records it in its audit trail, so every account
+     * step names the address and the user agent of the request it serves, not the application's server.
+     */
     @Test
-    void should_EndTheSessionAtIdentityAndSayWhereTheBrowserGoes_when_UserSignsOut() {
-        connections.maintain();
-        approve();
-        connections.maintain();
-        signOutUrl = "http://localhost:" + identity.getAddress().getPort() + "/o/" + ORGANIZATION + "/logout/return?ticket=t";
-        assertThat(velodeIdentity.verify("valid-token")).isPresent();
+    void should_TellIdentityTheBrowserOfTheRequest_when_ManagingTheSecondFactor() {
+        connect();
+        MockHttpServletRequest signedIn = new MockHttpServletRequest();
+        signedIn.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"));
+        signedIn.setRemoteAddr(BROWSER_ADDRESS);
+        signedIn.addHeader("User-Agent", USER_AGENT);
+        VelodeIdentity.AuthenticatorSetup setup = new VelodeIdentity.AuthenticatorSetup(SETUP_ID, MANUAL_KEY, null, null, null);
 
-        assertThat(velodeIdentity.signOut("valid-token")).contains(signOutUrl);
-        assertThat(velodeIdentity.verify("valid-token")).isEmpty();
-        // Nothing left to end: the browser stays in the application.
-        assertThat(velodeIdentity.signOut("valid-token")).isEmpty();
+        assertThat(velodeIdentity.secondFactor(signedIn).failed()).isFalse();
+        assertThat(velodeIdentity.startAuthenticatorSetup(signedIn).setup().id()).isEqualTo(SETUP_ID);
+        assertThat(velodeIdentity.resendAuthenticatorCode(signedIn, setup).failed()).isFalse();
+        assertThat(velodeIdentity.confirmAuthenticator(signedIn, setup, "87654321", "123456").failed()).isFalse();
+        assertThat(velodeIdentity.disableAuthenticator(signedIn, "000000").error()).isEqualTo("INVALID_CODE");
+        assertThat(velodeIdentity.disableAuthenticator(signedIn, "123456").secondFactor().authenticator()).isFalse();
 
-        sessionEnded = false;
-        signOutUrl = "https://elsewhere.example/logout/return?ticket=t";
-        assertThat(velodeIdentity.signOut("valid-token")).isEmpty();
+        assertThat(paths).containsExactly("/account/second-factor", "/account/authenticator/setup",
+            "/account/authenticator/resend", "/account/authenticator/confirm", "/account/authenticator/disable",
+            "/account/authenticator/disable");
+        assertThat(requests).allSatisfy(body -> assertThat(body).contains(
+            "\"appSlug\":\"lista\"", "\"token\":\"valid-token\"", "\"clientAddress\":\"" + BROWSER_ADDRESS + "\"",
+            "\"userAgent\":\"" + USER_AGENT + "\""));
+        assertThat(lastSentTo("/account/authenticator/resend")).contains(
+            "\"setupId\":\"" + SETUP_ID + "\"", "\"manualKey\":\"" + MANUAL_KEY + "\"");
+        assertThat(lastSentTo("/account/authenticator/disable")).contains("\"code\":\"123456\"");
+    }
+
+    /** The settings page goes through the connector, which reads the browser from the page's own request. */
+    @Test
+    void should_TellIdentityTheBrowserOfTheRequest_when_TheSettingsPageAsks() throws Exception {
+        connect();
+        VelodeIdentityFilter filter = filter();
+        String[][] steps = {
+            {"GET", "second-factor", null}, {"POST", "authenticator/setup", "{}"},
+            {"POST", "authenticator/resend", "{}"},
+            {"POST", "authenticator/confirm", "{\"emailCode\":\"87654321\",\"code\":\"123456\"}"},
+            {"POST", "authenticator/disable", "{\"code\":\"123456\"}"}
+        };
+
+        for (String[] step : steps) {
+            MockHttpServletRequest request = new MockHttpServletRequest(step[0], "/velode-identity/account/" + step[1]);
+            request.setRemoteAddr(BROWSER_ADDRESS);
+            request.addHeader("User-Agent", USER_AGENT);
+            request.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"),
+                new Cookie("velode_identity_authenticator_setup", SETUP_ID + "." + MANUAL_KEY));
+            if (step[2] != null) {
+                request.setContentType("application/json");
+                request.setContent(step[2].getBytes(StandardCharsets.UTF_8));
+            }
+
+            assertThat(send(filter, request).getStatus()).as(step[1]).isEqualTo(200);
+            assertThat(lastSentTo("/account/" + step[1])).as(step[1]).contains(
+                "\"token\":\"valid-token\"", "\"clientAddress\":\"" + BROWSER_ADDRESS + "\"",
+                "\"userAgent\":\"" + USER_AGENT + "\"");
+        }
+        assertThat(paths).hasSize(steps.length);
+    }
+
+    /**
+     * A sign-out ends the session at Identity at once, and at once here too, whatever is remembered about it. The
+     * answer is not read: an address an earlier Identity names for the browser is not followed and a failure is not
+     * the user's to see.
+     */
+    @Test
+    void should_EndTheSessionAtIdentityAndReadNothingFromItsAnswer_when_UserSignsOut() {
+        VelodeIdentity remembering = remembering(Duration.ofSeconds(5), new AtomicLong());
+        signOutUrl = host() + "/o/" + ORGANIZATION + "/logout/return?ticket=t";
+        assertThat(remembering.verify("valid-token")).isPresent();
+
+        remembering.signOut("valid-token");
+
+        assertThat(paths.getLast()).isEqualTo("/session/revoke");
+        assertThat(requests.getLast()).isEqualTo("{\"appSlug\":\"lista\",\"token\":\"valid-token\"}");
+        assertThat(sessionEnded).isTrue();
+        assertThat(remembering.verify("valid-token")).isEmpty();
+
+        // Nothing left to end, or an Identity that fails: the sign-out says nothing about it.
+        remembering.signOut("valid-token");
+        identityBusy = true;
+        remembering.signOut("valid-token");
+        identityBusy = false;
+        assertThat(paths.stream().filter("/session/revoke"::equals)).hasSize(3);
+
+        int sent = paths.size();
+        remembering.signOut(null);
+        remembering.signOut(" ");
+        assertThat(paths).hasSize(sent);
+    }
+
+    /**
+     * The sign-out form leaves the browser at the application's signed-out page. An earlier Identity names an address
+     * of its own in its answer to end its sign-in there too; the browser is not sent to it.
+     */
+    @Test
+    void should_LeaveTheBrowserInTheApplication_when_IdentityNamesAnAddressToSignOutAt() throws Exception {
+        connect();
+        signOutUrl = host() + "/o/" + ORGANIZATION + "/logout/return?ticket=t";
+        for (String signedOutPage : new String[] {"/", "/signed-out"}) {
+            sessionEnded = false;
+            MockHttpServletRequest logout = new MockHttpServletRequest("POST", "/lista/velode-identity/logout");
+            logout.setContextPath("/lista");
+            logout.addHeader("Origin", "https://lista.velode.io");
+            logout.addHeader("Sec-Fetch-Site", "same-origin");
+            logout.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"));
+
+            MockHttpServletResponse signedOut = send(new VelodeIdentityFilter(
+                velodeIdentity, properties().appOrigin(), "/login", signedOutPage), logout);
+
+            assertThat(signedOut.getStatus()).isEqualTo(303);
+            assertThat(signedOut.getHeader("Location")).isEqualTo("/lista" + signedOutPage)
+                .doesNotContain("localhost", "ticket");
+            assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
+            assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getPath()).isEqualTo("/lista");
+            assertThat(signedOut.getContentAsString()).isEmpty();
+            assertThat(paths.getLast()).isEqualTo("/session/revoke");
+            assertThat(sessionEnded).isTrue();
+        }
+    }
+
+    /** A sign-out does not wait for Identity: with Identity out of reach the user still leaves this application. */
+    @Test
+    void should_SignOutOfTheApplication_when_IdentityIsOutOfReach() throws Exception {
+        VelodeIdentity remembering = remembering(Duration.ofSeconds(5), new AtomicLong());
+        assertThat(remembering.verify("valid-token")).isPresent();
+        assertThat(remembering.verify("valid-token")).isPresent();
+        assertThat(verifications()).isOne();
+        outOfReach = true;
+        assertThatThrownBy(() -> remembering.verify("another-token")).isInstanceOf(IdentityUnavailableException.class);
+        MockHttpServletRequest logout = new MockHttpServletRequest("POST", "/velode-identity/logout");
+        logout.addHeader("Origin", "https://lista.velode.io");
+        logout.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"));
+
+        MockHttpServletResponse signedOut = send(new VelodeIdentityFilter(
+            remembering, properties().appOrigin(), "/login", "/signed-out"), logout);
+
+        assertThat(signedOut.getStatus()).isEqualTo(303);
+        assertThat(signedOut.getHeader("Location")).isEqualTo("/signed-out");
+        assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
+        // What Identity said about the session is no longer trusted: the next request asks again.
+        outOfReach = false;
+        assertThat(remembering.verify("valid-token")).isPresent();
+        assertThat(verifications()).isEqualTo(2);
     }
 
     @Test
@@ -192,31 +430,39 @@ class VelodeIdentityTest {
         connections.maintain();
 
         assertThat(velodeIdentity.isConnected()).isFalse();
-        assertThat(velodeIdentity.loginUrl("state")).isEmpty();
+        assertThat(velodeIdentity.loginOptions()).isEmpty();
         assertThat(velodeIdentity.verify("valid-token")).isEmpty();
+        velodeIdentity.signOut("valid-token");
         assertThat(pendingKeys).hasSize(1);
+        assertThat(paths).containsExactly("/connection");
         assertThat(requests.getFirst()).contains("\"origin\":\"https://lista.velode.io\"",
-            "\"name\":\"Lista \\\"beta\\\"\"", "\"invitation\":\"" + INVITATION + "\"",
-            "\"callbackPath\":\"/velode-identity/callback\"");
+            "\"name\":\"Lista \\\"beta\\\"\"", "\"invitation\":\"" + INVITATION + "\"");
 
         // The invitation is used by now; Identity knows the key and no longer looks at it.
         approve();
         connections.maintain();
 
-        assertThat(velodeIdentity.loginUrl("a b")).contains(
-            "http://localhost:" + identity.getAddress().getPort() + "/sign-in?appSlug=lista"
-                + "&returnTo=https%3A%2F%2Flista.velode.io%2Fvelode-identity%2Fcallback&state=a+b");
         assertThat(velodeIdentity.verify("valid-token")).hasValueSatisfying(user -> {
             assertThat(user.userId()).hasToString(USER_ID);
             assertThat(user.email()).isEqualTo("user@velode.io");
         });
-        assertThat(velodeIdentity.exchange("valid-code")).hasValueSatisfying(session -> {
-            assertThat(session.token()).isEqualTo("valid-token");
-            assertThat(session.expiresAt()).isEqualTo(NOW.plus(Duration.ofDays(1)));
-            assertThat(session).hasToString("IdentitySession[user=" + session.user() + "]");
-        });
         assertThat(velodeIdentity.verify("expired-token")).isEmpty();
         assertThat(velodeIdentity.isConnected()).isTrue();
+    }
+
+    /** Identity returns no sign-in to the application, so asking to connect names no address for it to return one to. */
+    @Test
+    void should_NameNoCallback_when_AskingToConnect() {
+        connections.maintain();
+        approve();
+        connections.maintain();
+
+        assertThat(paths).containsExactly("/connection", "/connection");
+        assertThat(requests).allSatisfy(body -> {
+            assertThat(body).doesNotContainIgnoringCase("callback");
+            assertThat(java.util.regex.Pattern.compile("\"([A-Za-z]+)\":").matcher(body).results()
+                .map(field -> field.group(1))).containsExactly("origin", "name", "key", "invitation");
+        });
     }
 
     @Test
@@ -409,7 +655,7 @@ class VelodeIdentityTest {
         connections.maintain();
 
         assertThat(pendingKeys).isEmpty();
-        assertThat(velodeIdentity.loginUrl("state")).isEmpty();
+        assertThat(velodeIdentity.loginOptions()).isEmpty();
         assertThat(output).doesNotContain(INVITATION).containsOnlyOnce(
             "Velode Identity did not accept velode.identity.invitation: it was used, has expired or was created for"
                 + " another address than https://lista.velode.io. Create a new one in the organization's panel");
@@ -456,24 +702,205 @@ class VelodeIdentityTest {
         assertThat(velodeIdentity.startLogin("user@velode.io", BROWSER, null).error()).isEqualTo(LoginStep.NOT_CONNECTED);
         connect();
 
-        assertThat(velodeIdentity.loginOptions()).contains(new LoginOptions("site-key", "identity_start"));
+        assertThat(velodeIdentity.loginOptions()).contains(new LoginOptions("site-key", "identity_start", null, List.of()));
         LoginStep started = velodeIdentity.startLogin("user@velode.io", BROWSER, "solved-token");
         assertThat(started.next()).isEqualTo(LoginStep.Next.EMAIL_CODE);
         assertThat(started.flow()).isEqualTo(new LoginFlow(UUID.fromString(FLOW_ID), FLOW_SECRET));
         assertThat(started.flow()).hasToString("LoginFlow[id=" + FLOW_ID + "]");
         assertThat(requests.getLast()).contains(
-            "\"appSlug\":\"lista\"", "\"email\":\"user@velode.io\"", "\"clientAddress\":\"" + BROWSER + "\"",
+            "\"appSlug\":\"lista\"", "\"email\":\"user@velode.io\"", "\"clientAddress\":\"" + BROWSER_ADDRESS + "\"",
             "\"turnstileToken\":\"solved-token\"");
 
         assertThat(velodeIdentity.submitLoginCode(started.flow(), "00000000", BROWSER).error()).isEqualTo("INVALID_CODE");
         LoginStep totp = velodeIdentity.submitLoginCode(started.flow(), "22222222", BROWSER);
         assertThat(totp.next()).isEqualTo(LoginStep.Next.TOTP);
         assertThat(totp.flow()).isEqualTo(started.flow());
-        LoginStep done = velodeIdentity.submitAuthenticatorCode(totp.flow(), "123456", BROWSER);
+        LoginStep done = velodeIdentity.submitAuthenticatorCode(totp.flow(), "123456", BROWSER, null);
         assertThat(done.next()).isEqualTo(LoginStep.Next.DONE);
         assertThat(done.session().token()).isEqualTo("valid-token");
         assertThat(done.session().user().userId()).hasToString(USER_ID);
+        assertThat(done.session().expiresAt()).isEqualTo(NOW.plus(Duration.ofDays(1)));
+        assertThat(done.session()).hasToString("IdentitySession[user=" + done.session().user() + "]");
         assertThat(requests.getLast()).contains("\"token\":\"valid-token\"");
+    }
+
+    /**
+     * Identity applies its limits and lockouts to the user's browser and records it, so every step of a sign-in
+     * names the browser's address and what it calls itself.
+     */
+    @Test
+    void should_TellIdentityTheBrowsersAddressAndUserAgent_when_SigningIn() {
+        providerSignIn = true;
+        connect();
+        String[] browser = {"\"clientAddress\":\"" + BROWSER_ADDRESS + "\"", "\"userAgent\":\"" + USER_AGENT + "\""};
+
+        LoginFlow flow = velodeIdentity.startLogin("user@velode.io", BROWSER, null).flow();
+        assertThat(velodeIdentity.resendLoginCode(flow, BROWSER, "solved-token").next()).isEqualTo(LoginStep.Next.EMAIL_CODE);
+        assertThat(velodeIdentity.submitLoginCode(flow, "22222222", BROWSER).next()).isEqualTo(LoginStep.Next.TOTP);
+        assertThat(velodeIdentity.submitAuthenticatorCode(flow, "123456", BROWSER, null).next()).isEqualTo(LoginStep.Next.DONE);
+        OAuthStart started = velodeIdentity.startOAuthLogin("google", BROWSER, null);
+        assertThat(velodeIdentity.completeOAuthLogin(started.flow(), OAUTH_STATE, "done-code", null, null, BROWSER).next())
+            .isEqualTo(LoginStep.Next.DONE);
+
+        for (String step : new String[] {"start", "resend", "email-code", "totp", "oauth-start", "oauth-callback"}) {
+            assertThat(lastSentTo("/login-flow/" + step)).as(step).contains(browser);
+        }
+        assertThat(lastSentTo("/login-flow/resend")).contains("\"turnstileToken\":\"solved-token\"",
+            "\"flowId\":\"" + FLOW_ID + "\"");
+        // Asking who a session belongs to, or what the page shows, serves no browser in particular.
+        velodeIdentity.loginOptions();
+        assertThat(lastSentTo("/verify")).doesNotContain("clientAddress", "userAgent");
+        assertThat(lastSentTo("/login-flow/options")).isEqualTo("{\"appSlug\":\"lista\"}");
+    }
+
+    /** The page's steps go through the connector, which reads the browser from the page's own request. */
+    @Test
+    void should_TellIdentityTheBrowserOfTheRequest_when_TheSignInPageAsks() throws Exception {
+        providerSignIn = true;
+        connect();
+        VelodeIdentityFilter filter = filter();
+        String[] browser = {"\"clientAddress\":\"" + BROWSER_ADDRESS + "\"", "\"userAgent\":\"" + USER_AGENT + "\""};
+
+        Cookie flowCookie = flow(filter, "POST", "start", "{\"email\":\"user@velode.io\"}", null)
+            .getCookie("velode_identity_flow");
+        assertThat(flow(filter, "POST", "resend", "{}", flowCookie).getStatus()).isEqualTo(200);
+        assertThat(flow(filter, "POST", "code", "{\"code\":\"22222222\"}", flowCookie).getStatus()).isEqualTo(200);
+        assertThat(flow(filter, "POST", "totp", "{\"code\":\"123456\"}", flowCookie).getStatus()).isEqualTo(200);
+        Cookie providerFlow = flow(filter, "POST", "oauth-start", "{\"provider\":\"google\"}", null)
+            .getCookie("velode_identity_flow");
+        MockHttpServletRequest callback = new MockHttpServletRequest("GET", VelodeIdentity.OAUTH_CALLBACK_PATH);
+        callback.setRemoteAddr(BROWSER_ADDRESS);
+        callback.addHeader("User-Agent", USER_AGENT);
+        callback.setCookies(providerFlow);
+        callback.setParameter("state", OAUTH_STATE);
+        callback.setParameter("code", "done-code");
+        assertThat(send(filter, callback).getStatus()).isEqualTo(303);
+
+        for (String step : new String[] {"start", "resend", "email-code", "totp", "oauth-start", "oauth-callback"}) {
+            assertThat(lastSentTo("/login-flow/" + step)).as(step).contains(browser);
+        }
+    }
+
+    /**
+     * Identity keeps 512 characters of a user agent, so no more is sent, and a browser that names none is not given
+     * one; the address alone still tells Identity whom to count.
+     */
+    @Test
+    void should_SendAtMost512CharactersOfTheUserAgentAndNoneWhenTheBrowserNamesNone() {
+        connect();
+        String kept = "A".repeat(512);
+        assertThat(new Browser(BROWSER_ADDRESS, kept + "B".repeat(100)).userAgent()).isEqualTo(kept);
+        assertThat(new Browser(BROWSER_ADDRESS, kept).userAgent()).isEqualTo(kept);
+        assertThat(new Browser(BROWSER_ADDRESS, kept + "B")).isEqualTo(new Browser(BROWSER_ADDRESS, kept));
+
+        velodeIdentity.startLogin("user@velode.io", new Browser(BROWSER_ADDRESS, kept + "B".repeat(100)), null);
+        assertThat(requests.getLast()).contains("\"userAgent\":\"" + kept + "\"").doesNotContain("B");
+
+        for (String none : new String[] {null, "", " ", "\t "}) {
+            velodeIdentity.startLogin("user@velode.io", new Browser(BROWSER_ADDRESS, none), null);
+            assertThat(requests.getLast()).as(String.valueOf(none))
+                .contains("\"clientAddress\":\"" + BROWSER_ADDRESS + "\"").doesNotContain("userAgent");
+        }
+        velodeIdentity.startLogin("user@velode.io", new Browser(null, USER_AGENT), null);
+        assertThat(requests.getLast()).contains("\"userAgent\":\"" + USER_AGENT + "\"").doesNotContain("clientAddress");
+    }
+
+    /** The browser of a request is the address it came from and its {@code User-Agent} header. */
+    @Test
+    void should_ReadTheBrowserFromTheRequest() throws Exception {
+        connect();
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setRemoteAddr(BROWSER_ADDRESS);
+        assertThat(Browser.of(request)).isEqualTo(new Browser(BROWSER_ADDRESS, null));
+        request.addHeader("User-Agent", USER_AGENT);
+        assertThat(Browser.of(request)).isEqualTo(BROWSER);
+
+        // An over-long header is cut on its way to Identity, and a request without one sends none.
+        MockHttpServletRequest verbose = flowRequest("POST", "start", "{\"email\":\"user@velode.io\"}", "A".repeat(600));
+        assertThat(Browser.of(verbose).userAgent()).isEqualTo("A".repeat(512));
+        assertThat(send(filter(), verbose).getStatus()).isEqualTo(200);
+        assertThat(requests.getLast()).contains("\"userAgent\":\"" + "A".repeat(512) + "\"",
+            "\"clientAddress\":\"" + BROWSER_ADDRESS + "\"").doesNotContain("A".repeat(513));
+
+        for (String none : new String[] {null, "", "  "}) {
+            MockHttpServletRequest silent = flowRequest("POST", "start", "{\"email\":\"user@velode.io\"}", none);
+            assertThat(send(filter(), silent).getStatus()).as(String.valueOf(none)).isEqualTo(200);
+            assertThat(requests.getLast()).as(String.valueOf(none))
+                .contains("\"clientAddress\":\"" + BROWSER_ADDRESS + "\"").doesNotContain("userAgent");
+
+            MockHttpServletRequest signedIn = new MockHttpServletRequest();
+            signedIn.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"));
+            signedIn.setRemoteAddr(BROWSER_ADDRESS);
+            if (none != null) {
+                signedIn.addHeader("User-Agent", none);
+            }
+            assertThat(velodeIdentity.secondFactor(signedIn).failed()).isFalse();
+            assertThat(requests.getLast()).as(String.valueOf(none))
+                .contains("\"clientAddress\":\"" + BROWSER_ADDRESS + "\"").doesNotContain("userAgent");
+        }
+        MockHttpServletRequest verboseAccount = new MockHttpServletRequest();
+        verboseAccount.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"));
+        verboseAccount.addHeader("User-Agent", "A".repeat(513));
+        assertThat(velodeIdentity.secondFactor(verboseAccount).failed()).isFalse();
+        assertThat(requests.getLast()).contains("\"userAgent\":\"" + "A".repeat(512) + "\"").doesNotContain("A".repeat(513));
+    }
+
+    /**
+     * After some wrong authenticator codes Identity asks for a Turnstile token with the next one. The page solves it
+     * for the action Identity names and the connector passes it on; while Identity asks for none, none is sent.
+     */
+    @Test
+    void should_SendTheTurnstileTokenWithTheAuthenticatorCode_when_IdentityAsksForOne() throws Exception {
+        connect();
+        LoginFlow flow = velodeIdentity.startLogin("user@velode.io", BROWSER, null).flow();
+        assertThat(velodeIdentity.submitLoginCode(flow, "22222222", BROWSER).next()).isEqualTo(LoginStep.Next.TOTP);
+
+        assertThat(velodeIdentity.submitAuthenticatorCode(flow, "654321", BROWSER, null).error())
+            .isEqualTo("TURNSTILE_REJECTED");
+        assertThat(lastSentTo("/login-flow/totp")).doesNotContain("turnstileToken");
+        LoginStep done = velodeIdentity.submitAuthenticatorCode(flow, "654321", BROWSER, "solved-token");
+        assertThat(done.next()).isEqualTo(LoginStep.Next.DONE);
+        assertThat(lastSentTo("/login-flow/totp")).contains("\"code\":\"654321\"", "\"turnstileToken\":\"solved-token\"");
+
+        VelodeIdentityFilter filter = filter();
+        Cookie flowCookie = flow(filter, "POST", "start", "{\"email\":\"user@velode.io\"}", null)
+            .getCookie("velode_identity_flow");
+        assertThat(flow(filter, "POST", "code", "{\"code\":\"22222222\"}", flowCookie).getContentAsString())
+            .isEqualTo("{\"next\":\"TOTP\"}");
+        MockHttpServletResponse asked = flow(filter, "POST", "totp", "{\"code\":\"654321\"}", flowCookie);
+        assertThat(asked.getStatus()).isEqualTo(400);
+        assertThat(asked.getContentAsString()).isEqualTo("{\"error\":\"TURNSTILE_REJECTED\"}");
+        assertThat(asked.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(lastSentTo("/login-flow/totp")).doesNotContain("turnstileToken");
+
+        MockHttpServletResponse solved = flow(filter, "POST", "totp",
+            "{\"code\":\"654321\",\"turnstileToken\":\"solved-token\"}", flowCookie);
+        assertThat(solved.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
+        assertThat(solved.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
+        assertThat(lastSentTo("/login-flow/totp")).contains("\"turnstileToken\":\"solved-token\"");
+    }
+
+    /**
+     * The page needs the action to solve that token for. Identity names it apart from the action of a token that
+     * starts a sign-in, which an organization may not require at all.
+     */
+    @Test
+    void should_NameTheSecondFactorTurnstileAction_when_IdentityNamesOne() throws Exception {
+        connect();
+        VelodeIdentityFilter filter = filter();
+        secondFactorTurnstileAction = "identity_second_factor";
+
+        assertThat(velodeIdentity.loginOptions())
+            .contains(new LoginOptions("site-key", "identity_start", "identity_second_factor", List.of()));
+        assertThat(flow(filter, "GET", "options", null, null).getContentAsString()).isEqualTo(
+            "{\"turnstileSiteKey\":\"site-key\",\"turnstileAction\":\"identity_start\","
+                + "\"secondFactorTurnstileAction\":\"identity_second_factor\",\"providers\":[]}");
+
+        startTurnstile = false;
+        assertThat(velodeIdentity.loginOptions())
+            .contains(new LoginOptions("site-key", null, "identity_second_factor", List.of()));
+        assertThat(flow(filter, "GET", "options", null, null).getContentAsString()).isEqualTo(
+            "{\"turnstileSiteKey\":\"site-key\",\"secondFactorTurnstileAction\":\"identity_second_factor\",\"providers\":[]}");
     }
 
     @Test
@@ -562,32 +989,16 @@ class VelodeIdentityTest {
         logout.addHeader("Sec-Fetch-Site", "same-origin");
         logout.addHeader("Origin", "https://lista.velode.io");
         MockHttpServletResponse signedOut = send(filter, logout);
-        assertThat(signedOut.getRedirectedUrl()).isEqualTo("/");
+        assertThat(signedOut.getStatus()).isEqualTo(303);
+        assertThat(signedOut.getHeader("Location")).isEqualTo("/");
         assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
         assertThat(signedOut.getHeader("Cache-Control")).isEqualTo("no-store");
-    }
-
-    @Test
-    void should_ReturnHome_when_StateCookieCarriesAnUnreadableReturnAddress() throws Exception {
-        connect();
-        MockHttpServletRequest callback = new MockHttpServletRequest("GET", VelodeIdentity.CALLBACK_PATH);
-        callback.setCookies(new Cookie("velode_identity_state", "state.%%%"));
-        callback.setParameter("velode_identity_state", "state");
-        callback.setParameter("velode_identity_code", "valid-code");
-
-        MockHttpServletResponse response = send(filter(), callback);
-
-        assertThat(response.getRedirectedUrl()).isEqualTo("/");
-        assertThat(response.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
-        assertThat(response.getHeader("Referrer-Policy")).isEqualTo("no-referrer");
-        assertThat(response.getHeader("Cache-Control")).isEqualTo("no-store");
     }
 
     @Test
     void should_RefuseSession_when_IdentityAnswersWithoutAUsableUserTokenOrExpiry() {
         connect();
 
-        assertThat(velodeIdentity.exchange("incomplete-code")).isEmpty();
         assertThat(velodeIdentity.verify("incomplete-token")).isEmpty();
         LoginStep started = velodeIdentity.startLogin("user@velode.io", BROWSER, null);
         assertThat(velodeIdentity.submitLoginCode(started.flow(), "44444444", BROWSER).error())
@@ -626,21 +1037,21 @@ class VelodeIdentityTest {
         assertThat(started.toString()).doesNotContain(FLOW_SECRET, OAUTH_STATE);
         assertThat(requests.getLast()).contains("\"appSlug\":\"lista\"", "\"provider\":\"google\"",
             "\"redirectUri\":\"https://lista.velode.io/velode-identity/oauth/callback\"",
-            "\"clientAddress\":\"" + BROWSER + "\"", "\"turnstileToken\":\"solved-token\"");
+            "\"clientAddress\":\"" + BROWSER_ADDRESS + "\"", "\"turnstileToken\":\"solved-token\"");
 
         LoginStep done = velodeIdentity.completeOAuthLogin(
             started.flow(), OAUTH_STATE, "done-code", null, "https://accounts.google.com", BROWSER);
         assertThat(done.next()).isEqualTo(LoginStep.Next.DONE);
         assertThat(done.session().token()).isEqualTo("valid-token");
         assertThat(requests.get(requests.size() - 2)).contains("\"state\":\"" + OAUTH_STATE + "\"",
-            "\"code\":\"done-code\"", "\"iss\":\"https://accounts.google.com\"", "\"clientAddress\":\"" + BROWSER + "\"")
+            "\"code\":\"done-code\"", "\"iss\":\"https://accounts.google.com\"", "\"clientAddress\":\"" + BROWSER_ADDRESS + "\"")
             .doesNotContain("\"error\"");
         assertThat(requests.getLast()).contains("\"token\":\"valid-token\"");
 
         LoginStep totp = velodeIdentity.completeOAuthLogin(started.flow(), OAUTH_STATE, "totp-code", null, null, BROWSER);
         assertThat(totp.next()).isEqualTo(LoginStep.Next.TOTP);
         assertThat(totp.flow()).isEqualTo(started.flow());
-        assertThat(velodeIdentity.submitAuthenticatorCode(totp.flow(), "123456", BROWSER).next())
+        assertThat(velodeIdentity.submitAuthenticatorCode(totp.flow(), "123456", BROWSER, null).next())
             .isEqualTo(LoginStep.Next.DONE);
 
         assertThat(velodeIdentity.completeOAuthLogin(started.flow(), OAUTH_STATE, null, "access_denied", null, BROWSER)
@@ -729,8 +1140,16 @@ class VelodeIdentityTest {
     }
 
     private static MockHttpServletRequest flowRequest(String method, String step, String body) {
+        return flowRequest(method, step, body, USER_AGENT);
+    }
+
+    /** A step of the sign-in page as a browser with the given {@code User-Agent} header, or with none, sends it. */
+    private static MockHttpServletRequest flowRequest(String method, String step, String body, String userAgent) {
         MockHttpServletRequest request = new MockHttpServletRequest(method, "/velode-identity/flow/" + step);
-        request.setRemoteAddr(BROWSER);
+        request.setRemoteAddr(BROWSER_ADDRESS);
+        if (userAgent != null) {
+            request.addHeader("User-Agent", userAgent);
+        }
         if (body != null) {
             request.setContentType("application/json");
             request.setContent(body.getBytes(StandardCharsets.UTF_8));
@@ -746,7 +1165,33 @@ class VelodeIdentityTest {
     }
 
     private VelodeIdentityFilter filter() {
-        return new VelodeIdentityFilter(velodeIdentity, properties().appOrigin(), "/login", new SecureRandom());
+        return new VelodeIdentityFilter(velodeIdentity, properties().appOrigin(), "/login", "/");
+    }
+
+    /** What the connector last sent to a path of the organization's API. */
+    private synchronized String lastSentTo(String path) {
+        int index = paths.lastIndexOf(path);
+        assertThat(index).as(path).isNotNegative();
+        return requests.get(index);
+    }
+
+    private String host() {
+        return "http://localhost:" + identity.getAddress().getPort();
+    }
+
+    /** Identity's address document, with the fields that are given. */
+    private static String addresses(String organizationId, String apiUrl, String loginUrl) {
+        List<String> fields = new ArrayList<>();
+        if (organizationId != null) {
+            fields.add("\"organizationId\":\"" + organizationId + "\"");
+        }
+        if (loginUrl != null) {
+            fields.add("\"loginUrl\":\"" + loginUrl + "\"");
+        }
+        if (apiUrl != null) {
+            fields.add("\"apiUrl\":\"" + apiUrl + "\"");
+        }
+        return "{\"success\":true,\"data\":{" + String.join(",", fields) + "}}";
     }
 
     private Optional<VelodeIdentity.IdentityUser> manager(
@@ -762,6 +1207,7 @@ class VelodeIdentityTest {
         approve();
         connections.maintain();
         requests.clear();
+        paths.clear();
     }
 
     /** An application checks its user on every request; Identity is asked once while its answer is fresh. */
@@ -906,15 +1352,9 @@ class VelodeIdentityTest {
     /** Signing in tells whose session it is, so the first page after it does not ask Identity again. */
     @Test
     void should_NotAskAgain_when_SessionWasJustIssuedBySignIn() {
-        VelodeIdentity remembering = remembering(Duration.ofSeconds(5), new AtomicLong());
-
-        assertThat(remembering.exchange("valid-code")).isPresent();
-        assertThat(remembering.verify("valid-token")).isPresent();
-        assertThat(verifications()).isZero();
-
         VelodeIdentity ownPage = remembering(Duration.ofSeconds(5), new AtomicLong());
-        LoginStep started = ownPage.startLogin("user@velode.io", "203.0.113.9", null);
-        assertThat(ownPage.submitLoginCode(started.flow(), "12345678", "203.0.113.9").failed()).isFalse();
+        LoginStep started = ownPage.startLogin("user@velode.io", BROWSER, null);
+        assertThat(ownPage.submitLoginCode(started.flow(), "12345678", BROWSER).failed()).isFalse();
         assertThat(verifications()).isOne();
         assertThat(ownPage.verify("valid-token")).isPresent();
         assertThat(verifications()).isOne();
@@ -943,8 +1383,8 @@ class VelodeIdentityTest {
         assertThat(remembering.verify("valid-token")).isPresent();
         sessionEnded = true;
 
-        LoginStep started = remembering.startLogin("user@velode.io", "203.0.113.9", null);
-        LoginStep finished = remembering.submitLoginCode(started.flow(), "12345678", "203.0.113.9");
+        LoginStep started = remembering.startLogin("user@velode.io", BROWSER, null);
+        LoginStep finished = remembering.submitLoginCode(started.flow(), "12345678", BROWSER);
 
         assertThat(finished.failed()).isTrue();
         assertThat(finished.error()).isEqualTo(LoginStep.LOGIN_FAILED);
@@ -994,7 +1434,7 @@ class VelodeIdentityTest {
     }
 
     private VelodeIdentityProperties properties(Duration kept, int size) {
-        return new VelodeIdentityProperties(properties().url(), properties().appUrl(), null, null, kept, size, INVITATION, null);
+        return new VelodeIdentityProperties(properties().url(), properties().appUrl(), null, null, kept, size, INVITATION, null, null);
     }
 
     private synchronized long verifications() {
@@ -1046,23 +1486,27 @@ class VelodeIdentityTest {
     private VelodeIdentityProperties properties(String invitation) {
         return new VelodeIdentityProperties(
             "http://localhost:" + identity.getAddress().getPort() + "/o/" + ORGANIZATION + "/", "https://lista.velode.io/", null, null, Duration.ZERO, null,
-            invitation, null);
+            invitation, null, null);
     }
 
-    /** Identity says where the organization is reached; its sign-in page is not where the connector would guess. */
+    /** Identity says where the organization's calls go; that is not where the connector would guess. */
     private void tellAddresses(HttpExchange exchange) throws IOException {
         discoveries.incrementAndGet();
-        String host = "http://localhost:" + identity.getAddress().getPort();
         respond(exchange, 200, toldAddresses != null ? toldAddresses
-            : "{\"success\":true,\"data\":{\"organizationId\":\"" + ORGANIZATION + "\",\"loginUrl\":\"" + host
-                + "/sign-in\",\"apiUrl\":\"" + host + "/api/organizations/" + ORGANIZATION + "\"}}");
+            : addresses(ORGANIZATION, host() + "/api/organizations/" + ORGANIZATION, null));
     }
 
     private synchronized void answer(HttpExchange exchange) throws IOException {
+        if (outOfReach) {
+            // The connection ends without an answer, as it does when nothing reaches Identity.
+            exchange.close();
+            return;
+        }
         String path = exchange.getRequestURI().getPath().substring(("/api/organizations/" + ORGANIZATION).length());
         String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
         String key = exchange.getRequestHeaders().getFirst("X-Server-Connection-Key");
         requests.add(body);
+        paths.add(path);
         if ("/verify".equals(path) && holdVerification != null) {
             verificationArrived.countDown();
             await(holdVerification);
@@ -1095,9 +1539,10 @@ class VelodeIdentityTest {
             respond(exchange, 200, "{\"success\":true,\"data\":{\"userId\":\"" + USER_ID + "\",\"email\":\""
                 + "a".repeat(70_000) + "@velode.io\"}}");
         } else if ("/session/revoke".equals(path)) {
-            // Identity ends the session and, when the browser is signed in to it, says where to end that too.
-            if (body.contains("valid-token") && !sessionEnded) {
-                sessionEnded = true;
+            // Identity ends the session; one that still passes the browser by its own sign-out says where.
+            boolean ended = body.contains("valid-token") && !sessionEnded;
+            sessionEnded = sessionEnded || ended;
+            if (ended && signOutUrl != null) {
                 respond(exchange, 200, "{\"success\":true,\"data\":{\"signOutUrl\":\"" + signOutUrl + "\"}}");
             } else {
                 respond(exchange, 204, "");
@@ -1116,7 +1561,7 @@ class VelodeIdentityTest {
 
     /**
      * Identity answers for the user of {@code valid-token} only; a setup is confirmed with its own id and key, the
-     * mailed code 87654321 and the authenticator code 123456.
+     * mailed code 87654321 and the authenticator code 123456, which also turns the authenticator off.
      */
     private void account(HttpExchange exchange, String step, String body) throws IOException {
         if (!body.contains("\"token\":\"valid-token\"")) {
@@ -1129,6 +1574,8 @@ class VelodeIdentityTest {
             case "authenticator/setup" -> respond(exchange, 200, "{\"success\":true,\"data\":{\"setupId\":\"" + SETUP_ID
                 + "\",\"manualKey\":\"" + MANUAL_KEY + "\",\"otpauthUri\":\"otpauth://totp/Velode\","
                 + "\"qrDataUri\":\"data:image/png;base64,AA==\",\"expiresAt\":\"" + NOW.plus(Duration.ofMinutes(10)) + "\"}}");
+            case "authenticator/resend" -> respond(exchange, 200,
+                "{\"success\":true,\"data\":{\"authenticator\":false,\"securityKeys\":true}}");
             case "authenticator/confirm" -> {
                 if (body.contains("\"setupId\":\"" + SETUP_ID + "\",\"manualKey\":\"" + MANUAL_KEY + "\"")
                     && body.contains("\"emailCode\":\"87654321\"") && body.contains("\"code\":\"123456\"")) {
@@ -1137,13 +1584,22 @@ class VelodeIdentityTest {
                     respond(exchange, 400, "{\"status\":400,\"error\":\"INVALID_EMAIL_CODE\",\"message\":\"Not valid\"}");
                 }
             }
+            case "authenticator/disable" -> {
+                if (body.contains("\"code\":\"123456\"")) {
+                    respond(exchange, 200, "{\"success\":true,\"data\":{\"authenticator\":false,\"securityKeys\":true}}");
+                } else {
+                    respond(exchange, 400, "{\"status\":400,\"error\":\"INVALID_CODE\",\"message\":\"The code is not valid\"}");
+                }
+            }
             default -> respond(exchange, 404, "");
         }
     }
 
     /**
      * Identity decides each step; 22222222 belongs to an account with TOTP, 33333333 yields a token it disowns,
-     * 44444444 a session without an expiry, and broken@velode.io a flow without a usable identifier.
+     * 44444444 a session without an expiry, and broken@velode.io a flow without a usable identifier. 55555555 and
+     * the provider's {@code hosted-code} get the answer of an Identity that finishes the sign-in on its own page,
+     * and the authenticator code 654321 is taken only with a solved Turnstile token.
      */
     private void loginFlow(HttpExchange exchange, String step, String body) throws IOException {
         boolean ownFlow = body.contains("\"flowId\":\"" + FLOW_ID + "\",\"flowSecret\":\"" + FLOW_SECRET + "\"");
@@ -1154,7 +1610,10 @@ class VelodeIdentityTest {
         }
         switch (step) {
             case "options" -> respond(exchange, 200,
-                "{\"success\":true,\"data\":{\"turnstileSiteKey\":\"site-key\",\"turnstileAction\":\"identity_start\""
+                "{\"success\":true,\"data\":{\"turnstileSiteKey\":\"site-key\""
+                    + (startTurnstile ? ",\"turnstileAction\":\"identity_start\"" : "")
+                    + (secondFactorTurnstileAction != null
+                        ? ",\"secondFactorTurnstileAction\":\"" + secondFactorTurnstileAction + "\"" : "")
                     + (providerSignIn ? ",\"providers\":[\"google\",\"Not A Provider\",7]" : "") + "}}");
             case "oauth-start" -> oauthStart(exchange, body);
             case "oauth-callback" -> {
@@ -1164,6 +1623,8 @@ class VelodeIdentityTest {
                     respond(exchange, 400, "{\"status\":400,\"error\":\"OAUTH_CANCELLED\",\"message\":\"Cancelled\"}");
                 } else if (body.contains("\"code\":\"totp-code\"")) {
                     respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"TOTP\"}}");
+                } else if (body.contains("\"code\":\"hosted-code\"")) {
+                    respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"HOSTED_LOGIN\"}}");
                 } else if (body.contains("\"code\":\"done-code\"")) {
                     respondDone(exchange, "valid-token");
                 } else {
@@ -1172,6 +1633,13 @@ class VelodeIdentityTest {
             }
             case "start" -> respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"EMAIL_CODE\",\"flowId\":\""
                 + (body.contains("broken@") ? "not-a-uuid" : FLOW_ID) + "\",\"flowSecret\":\"" + FLOW_SECRET + "\"}}");
+            case "resend" -> {
+                if (ownFlow) {
+                    respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"EMAIL_CODE\"}}");
+                } else {
+                    respond(exchange, 400, "{\"status\":400,\"error\":\"NO_FLOW\",\"message\":\"No sign-in to continue\"}");
+                }
+            }
             case "email-code" -> {
                 if (ownFlow && body.contains("\"code\":\"22222222\"")) {
                     respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"TOTP\"}}");
@@ -1187,7 +1655,10 @@ class VelodeIdentityTest {
                 }
             }
             case "totp" -> {
-                if (ownFlow && body.contains("\"code\":\"123456\"")) {
+                if (ownFlow && body.contains("\"code\":\"654321\"")
+                    && !body.contains("\"turnstileToken\":\"solved-token\"")) {
+                    respond(exchange, 400, "{\"status\":400,\"error\":\"TURNSTILE_REJECTED\",\"message\":\"Solve it\"}");
+                } else if (ownFlow && (body.contains("\"code\":\"123456\"") || body.contains("\"code\":\"654321\""))) {
                     respondDone(exchange, issued);
                 } else {
                     respond(exchange, 400, "{\"status\":400,\"error\":\"INVALID_CODE\",\"message\":\"The code is not valid\"}");

@@ -19,7 +19,7 @@ class VelodeIdentityPropertiesTest {
 
     @Test
     void should_AcceptHttpsAddressesWithoutTheirTrailingSlash() {
-        VelodeIdentityProperties properties = new VelodeIdentityProperties(ORGANIZATION_URL + "/", APP_URL + "/", null, null, null, null, null, null);
+        VelodeIdentityProperties properties = new VelodeIdentityProperties(ORGANIZATION_URL + "/", APP_URL + "/", null, null, null, null, null, null, null);
 
         assertThat(properties.url()).isEqualTo(ORGANIZATION_URL);
         assertThat(properties.appUrl()).isEqualTo(APP_URL);
@@ -27,21 +27,21 @@ class VelodeIdentityPropertiesTest {
 
     @Test
     void should_TrustAConfirmationBriefly_when_NothingElseIsConfigured() {
-        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, null, null, null).verificationCache())
+        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, null, null, null, null).verificationCache())
             .isEqualTo(Duration.ofSeconds(5));
-        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, Duration.ZERO, null, null, null).verificationCache())
+        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, Duration.ZERO, null, null, null, null).verificationCache())
             .isZero();
-        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, Duration.ofMinutes(1), null, null, null)
+        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, Duration.ofMinutes(1), null, null, null, null)
             .verificationCache()).isEqualTo(Duration.ofMinutes(1));
     }
 
     @Test
     void should_RememberManySessions_when_NothingElseIsConfigured() {
-        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, null, null, null).verificationCacheSize())
+        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, null, null, null, null).verificationCacheSize())
             .isEqualTo(100_000);
-        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, 7, null, null).verificationCacheSize())
+        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, 7, null, null, null).verificationCacheSize())
             .isEqualTo(7);
-        assertThatThrownBy(() -> new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, 0, null, null))
+        assertThatThrownBy(() -> new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, 0, null, null, null))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("velode.identity.verification-cache-size must be at least 1");
     }
@@ -49,7 +49,7 @@ class VelodeIdentityPropertiesTest {
     @ParameterizedTest
     @ValueSource(strings = {"-PT1S", "PT1M1S", "PT1H"})
     void should_RefuseToStart_when_AConfirmationWouldBeTrustedForTooLong(String kept) {
-        assertThatThrownBy(() -> new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, Duration.parse(kept), null, null, null))
+        assertThatThrownBy(() -> new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, Duration.parse(kept), null, null, null, null))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("velode.identity.verification-cache must be between 0 and 60 seconds");
     }
@@ -57,7 +57,7 @@ class VelodeIdentityPropertiesTest {
     @ParameterizedTest
     @ValueSource(strings = {"http://localhost:8080", "http://127.0.0.1:8080", "http://[::1]:8080", "HTTP://LOCALHOST"})
     void should_AcceptPlainHttp_when_AddressIsThisMachine(String local) {
-        assertThat(new VelodeIdentityProperties(local + "/o/organization", local, null, null, null, null, null, null).appUrl()).isEqualTo(local);
+        assertThat(new VelodeIdentityProperties(local + "/o/organization", local, null, null, null, null, null, null, null).appUrl()).isEqualTo(local);
     }
 
     @ParameterizedTest
@@ -72,7 +72,7 @@ class VelodeIdentityPropertiesTest {
         "https://iam velode.io/o/organization"
     })
     void should_RefuseOrganizationAddress_when_ItIsNotSecureOrNotAnOrganization(String url) {
-        assertThatThrownBy(() -> new VelodeIdentityProperties(url, APP_URL, null, null, null, null, null, null))
+        assertThatThrownBy(() -> new VelodeIdentityProperties(url, APP_URL, null, null, null, null, null, null, null))
             .isInstanceOf(IllegalStateException.class)
             .hasMessageContaining("velode.identity.url");
     }
@@ -87,7 +87,7 @@ class VelodeIdentityPropertiesTest {
         " "
     })
     void should_RefuseApplicationAddress_when_ItIsNotAnHttpsOrigin(String appUrl) {
-        assertThatThrownBy(() -> new VelodeIdentityProperties(ORGANIZATION_URL, appUrl, null, null, null, null, null, null))
+        assertThatThrownBy(() -> new VelodeIdentityProperties(ORGANIZATION_URL, appUrl, null, null, null, null, null, null, null))
             .isInstanceOf(IllegalStateException.class)
             .hasMessageContaining("velode.identity.app-url");
     }
@@ -144,11 +144,68 @@ class VelodeIdentityPropertiesTest {
             .hasMessageContaining("velode.identity.login-page");
     }
 
+    /** A sign-out leaves the browser at home unless the application has a page of its own for it. */
+    @Test
+    void should_LeaveSignedOutUsersAtHome_when_NoSignedOutPageIsConfigured() {
+        assertThat(withSignedOutPage(null).signedOutPage()).isEqualTo("/");
+        assertThat(withSignedOutPage("").signedOutPage()).isEqualTo("/");
+        assertThat(withSignedOutPage(" ").signedOutPage()).isEqualTo("/");
+        assertThat(withSignedOutPage("/").signedOutPage()).isEqualTo("/");
+        assertThat(withSignedOutPage(" /signed-out ").signedOutPage()).isEqualTo("/signed-out");
+        assertThat(withSignedOutPage("/account/signed-out").signedOutPage()).isEqualTo("/account/signed-out");
+        // Each page is its own setting.
+        assertThat(withSignedOutPage("/signed-out").loginPage()).isEqualTo("/login");
+        assertThat(withLoginPage("/sign-in").signedOutPage()).isEqualTo("/");
+    }
+
+    /** The connector sends browsers to this page, so it must be a path of this application and of nothing else. */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "signed-out",
+        "//evil.example",
+        "///evil.example",
+        "/\\evil.example",
+        "https://evil.example/signed-out",
+        "https://iam.velode.io/o/891602e0-f43a-41de-a768-281aeaf8b913/logout",
+        "/signed-out?from=app",
+        "/signed-out#top",
+        "/signed out",
+        "/signed-out\r\nSet-Cookie: injected=1"
+    })
+    void should_RefuseToStart_when_SignedOutPageIsNotAPathOfThisApplication(String signedOutPage) {
+        assertThatThrownBy(() -> withSignedOutPage(signedOutPage))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("velode.identity.signed-out-page");
+    }
+
+    /** The same organization, however the address copied from the panel spells it. */
+    @Test
+    void should_NameTheOrganizationInLowerCase() {
+        String organization = "891602E0-F43A-41DE-A768-281AEAF8B913";
+
+        assertThat(withUrl(ORGANIZATION_URL).organizationId()).isEqualTo("891602e0-f43a-41de-a768-281aeaf8b913");
+        assertThat(withUrl("https://iam.velode.io/o/" + organization).organizationId())
+            .isEqualTo("891602e0-f43a-41de-a768-281aeaf8b913");
+        assertThat(withUrl("https://IAM.velode.io/o/" + organization + "/").organizationId())
+            .isEqualTo("891602e0-f43a-41de-a768-281aeaf8b913");
+        assertThat(withUrl("http://localhost:8080/o/Organization").organizationId()).isEqualTo("organization");
+        // The address itself is kept as it was given.
+        assertThat(withUrl("https://iam.velode.io/o/" + organization).url()).isEqualTo("https://iam.velode.io/o/" + organization);
+    }
+
+    private static VelodeIdentityProperties withUrl(String url) {
+        return new VelodeIdentityProperties(url, APP_URL, null, null, null, null, null, null, null);
+    }
+
+    private static VelodeIdentityProperties withSignedOutPage(String signedOutPage) {
+        return new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, null, null, null, signedOutPage);
+    }
+
     private static VelodeIdentityProperties withLoginPage(String loginPage) {
-        return new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, null, null, loginPage);
+        return new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, null, null, loginPage, null);
     }
 
     private static VelodeIdentityProperties withInvitation(String invitation) {
-        return new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, null, invitation, null);
+        return new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, null, invitation, null, null);
     }
 }
