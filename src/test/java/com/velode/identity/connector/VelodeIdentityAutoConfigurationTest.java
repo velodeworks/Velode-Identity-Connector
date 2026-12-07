@@ -1,6 +1,7 @@
 package com.velode.identity.connector;
 
 import com.velode.identity.connector.ConnectionManager.Connection;
+import jakarta.servlet.http.Cookie;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Locale;
@@ -28,6 +29,7 @@ class VelodeIdentityAutoConfigurationTest {
     private static final String ANOTHER_ORGANIZATION = "0b6f1e2d-3c4a-4b5c-8d9e-0f1a2b3c4d5e";
     private static final String IDENTITY = "https://iam.velode.io";
     private static final String APP_URL = "https://lista.velode.io";
+    private static final String SSO_COOKIE = "__Secure-velode_identity_sso";
 
     @Test
     void should_NameTheStoredConnectionTheSame_when_IdentityIsReachedAtAnotherAddress() {
@@ -194,6 +196,109 @@ class VelodeIdentityAutoConfigurationTest {
             });
     }
 
+    /**
+     * The application names the domain it shares its sign-in under, and the connector's own addresses use it: a
+     * sign-out drops the cookie of that domain, and a browser that holds one is taken to Identity with it.
+     */
+    @Test
+    void should_ShareTheSignInUnderTheConfiguredDomain() {
+        new WebApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(VelodeIdentityAutoConfiguration.class))
+            .withBean(ConnectionStore.class, UnusedStore::new)
+            .withPropertyValues(
+                "velode.identity.url=http://localhost:1/o/" + ORGANIZATION,
+                "velode.identity.app-url=" + APP_URL,
+                "velode.identity.sso-domain=Velode.IO")
+            .run(context -> {
+                assertThat(context).hasNotFailed();
+                assertThat(context.getBean(VelodeIdentityProperties.class).ssoDomain()).isEqualTo("velode.io");
+                VelodeIdentityFilter filter = context.getBean(VelodeIdentityFilter.class);
+                MockHttpServletRequest signOut = new MockHttpServletRequest("POST", "/velode-identity/logout");
+                signOut.addHeader("Origin", APP_URL);
+                MockHttpServletResponse signedOut = new MockHttpServletResponse();
+
+                filter.doFilter(signOut, signedOut, new MockFilterChain());
+
+                assertThat(signedOut.getStatus()).isEqualTo(303);
+                Cookie shared = signedOut.getCookie(SSO_COOKIE);
+                assertThat(shared).isNotNull();
+                assertThat(shared.getValue()).isEmpty();
+                assertThat(shared.getDomain()).isEqualTo("velode.io");
+                assertThat(shared.getPath()).isEqualTo("/");
+                assertThat(shared.getMaxAge()).isZero();
+
+                // The application is not connected, so the shared sign-in gets no session and its cookie stays.
+                MockHttpServletRequest enter = new MockHttpServletRequest("GET", "/velode-identity/sso");
+                enter.setParameter("returnTo", "/calendar");
+                enter.setCookies(new Cookie(SSO_COOKIE, "S".repeat(43)));
+                MockHttpServletResponse sent = new MockHttpServletResponse();
+
+                filter.doFilter(enter, sent, new MockFilterChain());
+
+                assertThat(sent.getStatus()).isEqualTo(303);
+                assertThat(sent.getHeader("Location")).isEqualTo("/login?returnTo=%2Fcalendar");
+                assertThat(sent.getCookies()).isEmpty();
+            });
+    }
+
+    /** Unless the application names a domain it shares nothing: no cookie of a domain is set, dropped or used. */
+    @Test
+    void should_ShareNoSignIn_when_NoDomainIsConfigured() {
+        new WebApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(VelodeIdentityAutoConfiguration.class))
+            .withBean(ConnectionStore.class, UnusedStore::new)
+            .withPropertyValues(
+                "velode.identity.url=http://localhost:1/o/" + ORGANIZATION,
+                "velode.identity.app-url=" + APP_URL)
+            .run(context -> {
+                assertThat(context).hasNotFailed();
+                assertThat(context.getBean(VelodeIdentityProperties.class).ssoDomain()).isNull();
+                VelodeIdentityFilter filter = context.getBean(VelodeIdentityFilter.class);
+                MockHttpServletRequest signOut = new MockHttpServletRequest("POST", "/velode-identity/logout");
+                signOut.addHeader("Origin", APP_URL);
+                signOut.setCookies(new Cookie(SSO_COOKIE, "S".repeat(43)));
+                MockHttpServletResponse signedOut = new MockHttpServletResponse();
+
+                filter.doFilter(signOut, signedOut, new MockFilterChain());
+
+                assertThat(signedOut.getStatus()).isEqualTo(303);
+                assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
+                assertThat(signedOut.getCookie(SSO_COOKIE)).isNull();
+                assertThat(signedOut.getCookies()).hasSize(1);
+
+                MockHttpServletRequest enter = new MockHttpServletRequest("GET", "/velode-identity/sso");
+                enter.setParameter("returnTo", "/calendar");
+                enter.setCookies(new Cookie(SSO_COOKIE, "S".repeat(43)));
+                MockHttpServletResponse sent = new MockHttpServletResponse();
+
+                filter.doFilter(enter, sent, new MockFilterChain());
+
+                assertThat(sent.getStatus()).isEqualTo(303);
+                assertThat(sent.getHeader("Location")).isEqualTo("/login?returnTo=%2Fcalendar");
+                assertThat(sent.getCookies()).isEmpty();
+            });
+    }
+
+    /** A domain the application does not live under is a mistake in its settings, told at startup. */
+    @Test
+    void should_NotStart_when_TheSsoDomainIsNotOneTheApplicationLivesUnder() {
+        for (String domain : new String[] {"evil.example", "io", "agenda.velode.io"}) {
+            new WebApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(VelodeIdentityAutoConfiguration.class))
+                .withBean(ConnectionStore.class, UnusedStore::new)
+                .withPropertyValues(
+                    "velode.identity.url=http://localhost:1/o/" + ORGANIZATION,
+                    "velode.identity.app-url=" + APP_URL,
+                    "velode.identity.sso-domain=" + domain)
+                .run(context -> {
+                    assertThat(context).as(domain).hasFailed();
+                    assertThat(context.getStartupFailure()).as(domain).rootCause()
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("velode.identity.sso-domain");
+                });
+        }
+    }
+
     private static String storeId(String url, String appUrl) {
         return VelodeIdentityAutoConfiguration.storeId(properties(url, appUrl));
     }
@@ -203,7 +308,7 @@ class VelodeIdentityAutoConfigurationTest {
     }
 
     private static VelodeIdentityProperties properties(String url, String appUrl) {
-        return new VelodeIdentityProperties(url, appUrl, null, null, null, null, null, null, null);
+        return new VelodeIdentityProperties(url, appUrl, null, null, null, null, null, null, null, null);
     }
 
     /** A store nothing is kept in: the application of these tests never connects. */
