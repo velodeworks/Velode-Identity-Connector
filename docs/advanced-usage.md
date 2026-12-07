@@ -253,3 +253,39 @@ Failures answer `{"error": CODE}`: `SIGNED_OUT` or `INVALID_SESSION` (`401`), `I
 sign-in steps. `VelodeIdentity` offers the same steps as `secondFactor`, `startAuthenticatorSetup`,
 `resendAuthenticatorCode`, `confirmAuthenticator` and `disableAuthenticator`, each taking the request that carries
 the session cookie.
+
+### Security Keys In Your Settings
+
+The same page can list the user's security keys, add one and remove one. Requires Identity with the security-key
+steps of the `account` protocol, and the application must live under one of the organization's application
+domains (`available` says so).
+
+| Request | Body | Success |
+| --- | --- | --- |
+| `GET /velode-identity/account/security-keys` | — | `{"available": bool, "keys": [{"id", "name", "createdAt", "lastUsedAt"?, "usable"}]}` |
+| `POST /velode-identity/account/security-keys/registration-options` | `{}` | `{"options"}` |
+| `POST /velode-identity/account/security-keys/register` | `{"name", "credential"}` | the list |
+| `POST /velode-identity/account/security-keys/remove` | `{"keyId"}` | the list |
+
+```html
+<script src="/velode-identity/webauthn.js"></script>
+```
+
+```js
+const answer = await VelodeIdentityKeys.register("Office key"); // the list, or {"error": ...}
+if (answer.error === "RECENT_AUTHENTICATION_REQUIRED") { /* ask the user to sign in again, then retry */ }
+await account("security-keys/remove", { keyId });
+```
+
+`VelodeIdentityKeys.register(name)` asks for the options, has the browser create the key and sends it; it answers
+`CANCELLED` when the user closes the browser's dialog and `UNSUPPORTED` when the browser cannot use keys. An open
+session alone does not prove who is at the keyboard, so adding and removing a key need a sign-in in this application
+a short while ago (15 minutes unless Identity is configured otherwise; a session obtained from a
+[shared sign-in](#one-sign-in-for-applications-under-one-domain) is as old as that sign-in). Otherwise Identity
+answers `RECENT_AUTHENTICATION_REQUIRED` (`403`): sign the user out and in again, then repeat. A key with
+`usable: false` was added under another domain; it does not sign here and can still be removed. `register` accepts
+up to 32 KB. Other failures: `SECURITY_KEYS_UNAVAILABLE`, `INVALID_NAME` or `INVALID_CREDENTIAL` (`400`),
+`KEY_NOT_FOUND` (`404`), `ALREADY_REGISTERED`, `TOO_MANY_KEYS` or `ADMIN_FACTOR_REQUIRED` (`409`: an administrator
+of Identity itself must keep a factor that works on Identity's own pages), and those of the steps above.
+`VelodeIdentity` offers `securityKeys`, `securityKeyRegistrationOptions`, `registerSecurityKey` and
+`removeSecurityKey`.

@@ -140,8 +140,8 @@ class IdentityClient {
     }
 
     /**
-     * A flat object: booleans as they are, lists as arrays of escaped text and every other value as escaped text,
-     * which is all the connector writes.
+     * An object: booleans as they are, lists as arrays, objects inside them as objects and every other value as
+     * escaped text, which is all the connector writes.
      */
     static String json(Map<String, ?> body) {
         return body.entrySet().stream()
@@ -152,6 +152,11 @@ class IdentityClient {
     private static String value(Object value) {
         if (value instanceof Boolean flag) {
             return flag.toString();
+        }
+        if (value instanceof Map<?, ?> object) {
+            return object.entrySet().stream()
+                .map(entry -> '"' + escape(String.valueOf(entry.getKey())) + "\":" + value(entry.getValue()))
+                .collect(Collectors.joining(",", "{", "}"));
         }
         if (value instanceof Collection<?> values) {
             return values.stream().map(IdentityClient::value).collect(Collectors.joining(",", "[", "]"));
@@ -194,6 +199,13 @@ class IdentityClient {
         List<String> texts(String field) {
             return data.get(field) instanceof List<?> values
                 ? values.stream().filter(String.class::isInstance).map(String.class::cast).toList()
+                : List.of();
+        }
+
+        /** The objects of an array field; empty when the field is missing or not an array. */
+        List<Map<?, ?>> objects(String field) {
+            return data.get(field) instanceof List<?> values
+                ? values.stream().filter(Map.class::isInstance).<Map<?, ?>>map(Map.class::cast).toList()
                 : List.of();
         }
     }

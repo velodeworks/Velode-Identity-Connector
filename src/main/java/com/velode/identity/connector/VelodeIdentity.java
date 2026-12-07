@@ -9,6 +9,7 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -227,6 +228,81 @@ public class VelodeIdentity {
     /** Turns the authenticator off with a code it shows; wrong codes count towards the sign-in lockouts. */
     public AccountStep disableAuthenticator(HttpServletRequest request, String code) {
         return accountStep("/account/authenticator/disable", request, fields("code", code));
+    }
+
+    /**
+     * The security keys of the user signed in through the connector's web endpoints, and whether this application
+     * can add one: it must live under one of the organization's application domains.
+     */
+    public SecurityKeysStep securityKeys(HttpServletRequest request) {
+        return securityKeysStep("/account/security-keys", request, fields());
+    }
+
+    /**
+     * What the browser needs to create a key for the signed-in user: {@link SecurityKeysStep#options()}. Identity
+     * answers {@code RECENT_AUTHENTICATION_REQUIRED} unless the user signed in a short while ago, because an open
+     * session alone does not prove who is at the keyboard; the application then asks the user to sign in again.
+     */
+    public SecurityKeysStep securityKeyRegistrationOptions(HttpServletRequest request) {
+        SecurityKeysStep step = securityKeysStep("/account/security-keys/registration-options", request, fields());
+        return step.failed() || step.options() != null ? step : SecurityKeysStep.failed(AccountStep.ACCOUNT_FAILED);
+    }
+
+    /**
+     * Adds the key the browser created for the options of {@link #securityKeyRegistrationOptions}.
+     *
+     * @param name what the user calls the key, 64 characters at most
+     * @param credential the browser's PublicKeyCredential as JSON text
+     */
+    public SecurityKeysStep registerSecurityKey(HttpServletRequest request, String name, String credential) {
+        return securityKeysStep(
+            "/account/security-keys/register", request, fields("name", name, "credential", credential));
+    }
+
+    /** Removes one of the user's keys, under the same recent sign-in rule as adding one. */
+    public SecurityKeysStep removeSecurityKey(HttpServletRequest request, UUID keyId) {
+        return securityKeysStep(
+            "/account/security-keys/remove", request, fields("keyId", keyId == null ? null : keyId.toString()));
+    }
+
+    private SecurityKeysStep securityKeysStep(String path, HttpServletRequest request, Map<String, String> fields) {
+        Optional<String> token = sessionToken(request);
+        if (token.isEmpty()) {
+            return SecurityKeysStep.failed(AccountStep.SIGNED_OUT);
+        }
+        fields.put("token", token.get());
+        Browser.of(request).describe(fields);
+        Optional<Response> sent = send(path, fields);
+        if (sent.isEmpty()) {
+            return SecurityKeysStep.failed(LoginStep.NOT_CONNECTED);
+        }
+        Response response = sent.get();
+        if (response.status() != 200) {
+            return SecurityKeysStep.failed(
+                response.text("error") == null ? AccountStep.ACCOUNT_FAILED : response.text("error"));
+        }
+        List<SecurityKey> keys = new ArrayList<>();
+        for (Map<?, ?> key : response.objects("keys")) {
+            try {
+                keys.add(new SecurityKey(
+                    UUID.fromString(String.valueOf(key.get("id"))), String.valueOf(key.get("name")),
+                    Instant.parse(String.valueOf(key.get("createdAt"))), instant(key.get("lastUsedAt")),
+                    Boolean.TRUE.equals(key.get("usable"))));
+            } catch (IllegalArgumentException | DateTimeParseException exception) {
+                return SecurityKeysStep.failed(AccountStep.ACCOUNT_FAILED);
+            }
+        }
+        return new SecurityKeysStep(
+            Boolean.parseBoolean(response.text("available")), List.copyOf(keys), options(response), null);
+    }
+
+    /** A moment Identity may leave out. */
+    private static Instant instant(Object value) {
+        try {
+            return value == null ? null : Instant.parse(value.toString());
+        } catch (DateTimeParseException exception) {
+            return null;
+        }
     }
 
     private AccountStep accountStep(String path, HttpServletRequest request, Map<String, String> fields) {
@@ -730,6 +806,39 @@ public class VelodeIdentity {
      * @param securityKeys whether the user has security keys
      */
     public record SecondFactor(boolean authenticator, boolean securityKeys) {
+    }
+
+    /**
+     * One of the user's security keys.
+     *
+     * @param name what the user called it
+     * @param lastUsedAt when it last signed in, or null while it never has
+     * @param usable whether it signs on this application's pages; one that does not was added under another domain
+     *     and can still be removed
+     */
+    public record SecurityKey(UUID id, String name, Instant createdAt, Instant lastUsedAt, boolean usable) {
+    }
+
+    /**
+     * What Identity decided for one step on the signed-in user's security keys.
+     *
+     * @param available whether this application can add a key
+     * @param keys the user's keys after the step, oldest first
+     * @param options what the browser creates a key from, as JSON text; only registration options answer it
+     * @param error Identity's error code, such as {@code RECENT_AUTHENTICATION_REQUIRED},
+     *     {@code SECURITY_KEYS_UNAVAILABLE}, {@code INVALID_CREDENTIAL}, {@code INVALID_NAME},
+     *     {@code ALREADY_REGISTERED}, {@code TOO_MANY_KEYS}, {@code ADMIN_FACTOR_REQUIRED} or {@code KEY_NOT_FOUND},
+     *     or one of the constants of {@link AccountStep}
+     */
+    public record SecurityKeysStep(boolean available, List<SecurityKey> keys, String options, String error) {
+
+        static SecurityKeysStep failed(String error) {
+            return new SecurityKeysStep(false, List.of(), null, error);
+        }
+
+        public boolean failed() {
+            return error != null;
+        }
     }
 
     /**

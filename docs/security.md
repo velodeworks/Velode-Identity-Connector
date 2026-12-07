@@ -101,6 +101,9 @@ names another site, or when it carries neither header, so another site's form ca
 - Turning the authenticator on needs a code mailed to the user as well as one of the new authenticator, so an open
   session alone cannot replace the user's second factor; turning it off needs a code of the authenticator.
 - The setup lives in an `HttpOnly` cookie until it expires or is confirmed; Identity keeps only hashes of it.
+- Adding or removing a security key needs a session that came from a sign-in a short while ago, which Identity
+  checks: a session left open, or a stolen one, cannot add a key of its own. Identity makes the challenge, uses
+  it once and accepts a new key only from the application's exact origin.
 
 ## What The Application Must Do
 

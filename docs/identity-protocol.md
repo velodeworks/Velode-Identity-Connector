@@ -142,11 +142,22 @@ state, without saying which), `OAUTH_CANCELLED`, `OAUTH_FAILED`, `UNKNOWN_EMAIL`
 | `/account/authenticator/resend` | `token`, `setupId`, `manualKey` | `authenticator`, `securityKeys` |
 | `/account/authenticator/confirm` | `token`, `setupId`, `manualKey`, `emailCode`, `code` | `authenticator`, `securityKeys` |
 | `/account/authenticator/disable` | `token`, `code` | `authenticator`, `securityKeys` |
+| `/account/security-keys` | `token` | `available`, `keys` |
+| `/account/security-keys/registration-options` | `token` | `options` |
+| `/account/security-keys/register` | `token`, `name`, `credential` | `available`, `keys` |
+| `/account/security-keys/remove` | `token`, `keyId` | `available`, `keys` |
 
 `token` is the user's session in this application, checked as `/verify` checks it (`401 INVALID_SESSION`
 otherwise). Each step also carries `clientAddress` and `userAgent`, as the sign-in steps do. Identity keeps only hashes of a setup's key and mailed code, so the connector keeps the key and sends it
 back. Error codes include `INVALID_EMAIL_CODE`, `INVALID_CODE`, `SETUP_EXPIRED`, `ALREADY_ENABLED`, `NOT_ENABLED`,
 `LOCKED`, `RATE_LIMITED` and `MAIL_UNAVAILABLE`.
+
+A key is `id`, `name`, `createdAt`, `lastUsedAt` when it has signed in, and `usable`, whether it signs on this
+application's pages. `options` is the JSON text of a WebAuthn `PublicKeyCredentialCreationOptionsJSON` and
+`credential` the JSON text of the browser's answer. Identity adds and removes a key only for a session that came
+from a sign-in a short while ago (`403 RECENT_AUTHENTICATION_REQUIRED`). Other error codes include
+`SECURITY_KEYS_UNAVAILABLE`, `INVALID_NAME`, `INVALID_CREDENTIAL`, `ALREADY_REGISTERED`, `TOO_MANY_KEYS`,
+`ADMIN_FACTOR_REQUIRED` and `KEY_NOT_FOUND`.
 
 Before handing a `DONE` session to the application, the connector calls `/verify` with its token and accepts it only
 when Identity names the same user.

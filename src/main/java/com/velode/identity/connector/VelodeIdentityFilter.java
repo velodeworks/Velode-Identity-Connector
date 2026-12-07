@@ -1,5 +1,7 @@
 package com.velode.identity.connector;
 
+import com.velode.identity.connector.VelodeIdentity.SecurityKey;
+import com.velode.identity.connector.VelodeIdentity.SecurityKeysStep;
 import com.velode.identity.connector.VelodeIdentity.AccountStep;
 import com.velode.identity.connector.VelodeIdentity.AuthenticatorSetup;
 import com.velode.identity.connector.VelodeIdentity.Browser;
@@ -68,6 +70,10 @@ class VelodeIdentityFilter extends HttpFilter {
     private static final int MAX_RETURN_TO_LENGTH = 1024;
     private static final String ACCOUNT_PATH = "/velode-identity/account/";
     private static final String SECOND_FACTOR_STEP = "second-factor";
+    private static final String SECURITY_KEYS_STEP = "security-keys";
+    private static final String KEY_REGISTER_STEP = "security-keys/register";
+    private static final Set<String> KEY_STEPS = Set.of(SECURITY_KEYS_STEP, "security-keys/registration-options",
+        KEY_REGISTER_STEP, "security-keys/remove");
     private static final Set<String> ACCOUNT_STEPS = Set.of(SECOND_FACTOR_STEP, "authenticator/setup",
         "authenticator/resend", "authenticator/confirm", "authenticator/disable");
     private static final String SETUP_COOKIE = "velode_identity_authenticator_setup";
@@ -278,12 +284,12 @@ class VelodeIdentityFilter extends HttpFilter {
     private void account(String step, HttpServletRequest request, HttpServletResponse response) throws IOException {
         response.setHeader("Cache-Control", "no-store");
         boolean post = "POST".equals(request.getMethod());
-        if (!ACCOUNT_STEPS.contains(step)) {
+        if (!ACCOUNT_STEPS.contains(step) && !KEY_STEPS.contains(step)) {
             json(response, HttpServletResponse.SC_NOT_FOUND, Map.of("error", "NOT_FOUND"));
             return;
         }
-        // The second factors are read with GET; every change is a POST.
-        if (SECOND_FACTOR_STEP.equals(step) == post) {
+        // The second factors and the keys are read with GET; every change is a POST.
+        if ((SECOND_FACTOR_STEP.equals(step) || SECURITY_KEYS_STEP.equals(step)) == post) {
             json(response, HttpServletResponse.SC_METHOD_NOT_ALLOWED, Map.of("error", "METHOD_NOT_ALLOWED"));
             return;
         }
@@ -296,9 +302,15 @@ class VelodeIdentityFilter extends HttpFilter {
             json(response, HttpServletResponse.SC_FORBIDDEN, Map.of("error", "CROSS_ORIGIN"));
             return;
         }
-        Map<String, Object> body = post ? body(request) : Map.of();
+        Map<String, Object> body = post
+            ? body(request, KEY_REGISTER_STEP.equals(step) ? MAX_CREDENTIAL_BODY_BYTES : MAX_BODY_BYTES)
+            : Map.of();
         if (body == null) {
             json(response, HttpServletResponse.SC_BAD_REQUEST, Map.of("error", "INVALID_REQUEST"));
+            return;
+        }
+        if (KEY_STEPS.contains(step)) {
+            securityKeys(step, body, request, response);
             return;
         }
         Optional<AuthenticatorSetup> setup = setupCookie(request);
@@ -318,6 +330,60 @@ class VelodeIdentityFilter extends HttpFilter {
             respond(step, result, request, response);
         } catch (IdentityUnavailableException exception) {
             json(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, Map.of("error", "IDENTITY_UNAVAILABLE"));
+        }
+    }
+
+    /**
+     * The signed-in user's security keys, for the application's own settings page: the list, what the browser needs
+     * to create one, the key it created, and removing one. Identity decides who may change them and when.
+     */
+    private void securityKeys(
+        String step, Map<String, Object> body, HttpServletRequest request, HttpServletResponse response
+    ) throws IOException {
+        try {
+            SecurityKeysStep result = switch (step) {
+                case SECURITY_KEYS_STEP -> identity.securityKeys(request);
+                case KEY_REGISTER_STEP -> identity.registerSecurityKey(
+                    request, text(body, "name"), text(body, "credential"));
+                case "security-keys/remove" -> identity.removeSecurityKey(request, keyId(text(body, "keyId")));
+                default -> identity.securityKeyRegistrationOptions(request);
+            };
+            if (result.failed()) {
+                json(response, accountStatus(result.error()), Map.of("error", result.error()));
+                return;
+            }
+            if (result.options() != null) {
+                // JSON text, as Identity wrote it: the page parses it and gives it to the browser.
+                json(response, HttpServletResponse.SC_OK, Map.of("options", result.options()));
+                return;
+            }
+            Map<String, Object> fields = new LinkedHashMap<>();
+            fields.put("available", result.available());
+            fields.put("keys", result.keys().stream().map(VelodeIdentityFilter::key).toList());
+            json(response, HttpServletResponse.SC_OK, fields);
+        } catch (IdentityUnavailableException exception) {
+            json(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, Map.of("error", IDENTITY_UNAVAILABLE));
+        }
+    }
+
+    private static Map<String, Object> key(SecurityKey key) {
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("id", key.id().toString());
+        fields.put("name", key.name());
+        fields.put("createdAt", key.createdAt().toString());
+        if (key.lastUsedAt() != null) {
+            fields.put("lastUsedAt", key.lastUsedAt().toString());
+        }
+        fields.put("usable", key.usable());
+        return fields;
+    }
+
+    /** The key a page names, or null for anything that names none: Identity then refuses the step. */
+    private static UUID keyId(String value) {
+        try {
+            return value == null ? null : UUID.fromString(value);
+        } catch (IllegalArgumentException exception) {
+            return null;
         }
     }
 
@@ -358,8 +424,12 @@ class VelodeIdentityFilter extends HttpFilter {
     private static int accountStatus(String error) {
         return switch (error) {
             case AccountStep.SIGNED_OUT, "INVALID_SESSION" -> HttpServletResponse.SC_UNAUTHORIZED;
-            case "INVALID_CODE", "INVALID_EMAIL_CODE", "VALIDATION_ERROR" -> HttpServletResponse.SC_BAD_REQUEST;
-            case "ALREADY_ENABLED", "NOT_ENABLED" -> HttpServletResponse.SC_CONFLICT;
+            case "INVALID_CODE", "INVALID_EMAIL_CODE", "VALIDATION_ERROR", "INVALID_CREDENTIAL", "INVALID_NAME",
+                "SECURITY_KEYS_UNAVAILABLE" -> HttpServletResponse.SC_BAD_REQUEST;
+            case "RECENT_AUTHENTICATION_REQUIRED" -> HttpServletResponse.SC_FORBIDDEN;
+            case "KEY_NOT_FOUND" -> HttpServletResponse.SC_NOT_FOUND;
+            case "ALREADY_ENABLED", "NOT_ENABLED", "ALREADY_REGISTERED", "TOO_MANY_KEYS", "ADMIN_FACTOR_REQUIRED" ->
+                HttpServletResponse.SC_CONFLICT;
             case "SETUP_EXPIRED" -> HttpServletResponse.SC_GONE;
             case "LOCKED" -> LOCKED;
             case "RATE_LIMITED" -> TOO_MANY_REQUESTS;

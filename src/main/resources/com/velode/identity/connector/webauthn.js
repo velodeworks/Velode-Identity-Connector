@@ -107,6 +107,39 @@
         /** Signs in with a passkey, when options say passkeys are offered. Answers {"next":"DONE"} or an error. */
         passkey() {
             return sign("/flow/passkey-options", "/flow/passkey");
+        },
+
+        /**
+         * Adds a security key for the signed-in user, from the application's settings page. Answers
+         * {"available":…,"keys":[…]} or an error, such as RECENT_AUTHENTICATION_REQUIRED: sign in again first.
+         */
+        async register(name) {
+            if (!supported()) {
+                return { error: "UNSUPPORTED" };
+            }
+            const offered = await step("/account/security-keys/registration-options", {});
+            if (offered.error) {
+                return offered;
+            }
+            let credential;
+            try {
+                const options = JSON.parse(offered.options);
+                credential = await navigator.credentials.create({
+                    publicKey: {
+                        ...options,
+                        challenge: decode(options.challenge),
+                        user: { ...options.user, id: decode(options.user.id) },
+                        excludeCredentials: descriptors(options.excludeCredentials)
+                    }
+                });
+            } catch (failure) {
+                if (failure && failure.name === "InvalidStateError") {
+                    // The authenticator already holds a key of this user.
+                    return { error: "ALREADY_REGISTERED" };
+                }
+                return { error: failure && failure.name === "NotAllowedError" ? "CANCELLED" : "UNSUPPORTED" };
+            }
+            return step("/account/security-keys/register", { name, credential: credentialJson(credential) });
         }
     };
 })();

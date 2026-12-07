@@ -34,6 +34,11 @@
   and `next` may be `SECURITY_KEY`; `flow/options` answers `passkeys`. `VelodeIdentity.securityKeyOptions`,
   `submitSecurityKey`, `startPasskeyLogin`, `submitPasskey`, `LoginStep.methods()`, `LoginStep.options()` and
   `LoginOptions.passkeys()`.
+- Security keys from the application's own settings page, against an Identity with the security-key steps of
+  the `account` protocol: `GET /velode-identity/account/security-keys` and
+  `POST /velode-identity/account/security-keys/{registration-options,register,remove}`,
+  `VelodeIdentityKeys.register(name)` in `webauthn.js`, and `VelodeIdentity.securityKeys`,
+  `securityKeyRegistrationOptions`, `registerSecurityKey` and `removeSecurityKey`.
 - `velode.identity.signed-out-page`, the path of the application a sign-out leaves the browser at.
 - The browser's user agent travels to Identity with its address, so Identity's audit trail describes the user's
   browser instead of the application's server.
