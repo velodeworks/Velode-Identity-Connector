@@ -29,7 +29,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 @ConfigurationProperties(prefix = "velode.identity")
 public record VelodeIdentityProperties(
     String url, String appUrl, String name, Duration keyRotation, Duration verificationCache, Integer verificationCacheSize,
-    String invitation, String loginPage, String signedOutPage
+    String invitation, String loginPage, String signedOutPage, String ssoDomain
 ) {
 
     private static final String ORGANIZATION_SEGMENT = "/o/";
@@ -45,6 +45,7 @@ public record VelodeIdentityProperties(
     private static final String DEFAULT_SIGNED_OUT_PAGE = "/";
     /** A path of this application only: the connector sends browsers there, adding its own query to the sign-in page. */
     private static final Pattern PAGE = Pattern.compile("/(?!/)[A-Za-z0-9._~!$&'()*+,;=:@%/-]*");
+    private static final Pattern DOMAIN_LABEL = Pattern.compile("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?");
 
     public VelodeIdentityProperties {
         url = withoutTrailingSlash(url);
@@ -82,6 +83,15 @@ public record VelodeIdentityProperties(
         if (!PAGE.matcher(signedOutPage).matches()) {
             throw new IllegalStateException("velode.identity.signed-out-page must be a path of this application, such"
                 + " as /signed-out, without a query or fragment");
+        }
+        ssoDomain = ssoDomain == null || ssoDomain.isBlank() ? null : ssoDomain.trim().toLowerCase(Locale.ROOT);
+        if (ssoDomain != null) {
+            String host = URI.create(appUrl).getHost().toLowerCase(Locale.ROOT);
+            if (!isDomain(ssoDomain)
+                || !(host.equals(ssoDomain) || host.endsWith("." + ssoDomain))) {
+                throw new IllegalStateException("velode.identity.sso-domain must be the host of"
+                    + " velode.identity.app-url or a parent domain of it, such as example.com");
+            }
         }
     }
 
@@ -134,5 +144,19 @@ public record VelodeIdentityProperties(
         }
         String trimmed = value.trim();
         return trimmed.endsWith("/") ? trimmed.substring(0, trimmed.length() - 1) : trimmed;
+    }
+
+    /** A domain name of two labels or more whose last one is no number: a cookie cannot be shared under less. */
+    private static boolean isDomain(String domain) {
+        String[] labels = domain.split("\\.", -1);
+        if (domain.length() > 253 || labels.length < 2) {
+            return false;
+        }
+        for (String label : labels) {
+            if (!DOMAIN_LABEL.matcher(label).matches()) {
+                return false;
+            }
+        }
+        return !Character.isDigit(labels[labels.length - 1].charAt(0));
     }
 }

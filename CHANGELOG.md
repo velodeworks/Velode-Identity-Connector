@@ -24,6 +24,7 @@
   security key registered on Identity's own pages cannot sign in from the application (`LOGIN_FAILED`): such a key
   signs only there. The user registers a key from the application, or an administrator resets the old ones.
 - `LoginOptions` and `LoginStep` have new components; code that constructs `LoginOptions` passes `passkeys`.
+- `VelodeIdentityProperties` has a new last component, `ssoDomain`; code that constructs it passes null.
 
 ### Added
 
@@ -34,6 +35,17 @@
   and `next` may be `SECURITY_KEY`; `flow/options` answers `passkeys`. `VelodeIdentity.securityKeyOptions`,
   `submitSecurityKey`, `startPasskeyLogin`, `submitPasskey`, `LoginStep.methods()`, `LoginStep.options()` and
   `LoginOptions.passkeys()`.
+- Security keys from the application's own settings page, against an Identity with the security-key steps of
+  the `account` protocol: `GET /velode-identity/account/security-keys` and
+  `POST /velode-identity/account/security-keys/{registration-options,register,remove}`,
+  `VelodeIdentityKeys.register(name)` in `webauthn.js`, and `VelodeIdentity.securityKeys`,
+  `securityKeyRegistrationOptions`, `registerSecurityKey` and `removeSecurityKey`.
+- Providers that return with a form, as Apple does: `POST /velode-identity/oauth/callback` answers `303` to the
+  same path with a GET. With Spring Security, exclude it from CSRF.
+- One sign-in for the organization's applications under one domain, against an Identity with the shared sign-in
+  steps of the `login-flow` protocol: `velode.identity.sso-domain`, the `__Secure-velode_identity_sso` cookie and
+  `GET /velode-identity/sso?returnTo=…`. Signing out of one application signs the user out of the others.
+  `VelodeIdentity.shareSignIn` and `signInWithSharedSignIn`.
 - `velode.identity.signed-out-page`, the path of the application a sign-out leaves the browser at.
 - The browser's user agent travels to Identity with its address, so Identity's audit trail describes the user's
   browser instead of the application's server.
@@ -44,6 +56,11 @@
 
 - The connector needs only `apiUrl` from Identity's address document and no longer sends `callbackPath` when it
   asks to connect.
+
+### Fixed
+
+- A field Identity answers as `null` is read as absent. It was read as the text `null`, so the sign-in options of
+  an Organization without Turnstile named a site key `null`.
 
 ## 0.9.0
 

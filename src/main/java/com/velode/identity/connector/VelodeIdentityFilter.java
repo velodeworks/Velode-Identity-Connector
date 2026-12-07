@@ -1,5 +1,7 @@
 package com.velode.identity.connector;
 
+import com.velode.identity.connector.VelodeIdentity.SecurityKey;
+import com.velode.identity.connector.VelodeIdentity.SecurityKeysStep;
 import com.velode.identity.connector.VelodeIdentity.AccountStep;
 import com.velode.identity.connector.VelodeIdentity.AuthenticatorSetup;
 import com.velode.identity.connector.VelodeIdentity.Browser;
@@ -22,13 +24,13 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
-import org.springframework.boot.json.BasicJsonParser;
 import org.springframework.boot.json.JsonParseException;
 
 /**
@@ -39,6 +41,9 @@ import org.springframework.boot.json.JsonParseException;
 class VelodeIdentityFilter extends HttpFilter {
 
     static final String LOGOUT_PATH = "/velode-identity/logout";
+    static final String SSO_PATH = "/velode-identity/sso";
+    /** The prefix makes browsers keep it only when it is Secure, whoever under the domain tries to set it. */
+    static final String SSO_COOKIE = "__Secure-velode_identity_sso";
 
     private static final long serialVersionUID = 1L;
     private static final String RETURN_PARAMETER = "returnTo";
@@ -65,9 +70,16 @@ class VelodeIdentityFilter extends HttpFilter {
     /** The only form in which anything Identity says reaches the sign-in page's address. */
     private static final Pattern ERROR_CODE = Pattern.compile("[A-Z_]{1,40}");
     private static final int SEE_OTHER = 303;
+    /** What a provider's form may carry on to the callback's address; a name or an identity token never is. */
+    private static final List<String> OAUTH_RETURN_PARAMETERS = List.of("state", "code", "error");
+    private static final int MAX_OAUTH_PARAMETER_LENGTH = 2048;
     private static final int MAX_RETURN_TO_LENGTH = 1024;
     private static final String ACCOUNT_PATH = "/velode-identity/account/";
     private static final String SECOND_FACTOR_STEP = "second-factor";
+    private static final String SECURITY_KEYS_STEP = "security-keys";
+    private static final String KEY_REGISTER_STEP = "security-keys/register";
+    private static final Set<String> KEY_STEPS = Set.of(SECURITY_KEYS_STEP, "security-keys/registration-options",
+        KEY_REGISTER_STEP, "security-keys/remove");
     private static final Set<String> ACCOUNT_STEPS = Set.of(SECOND_FACTOR_STEP, "authenticator/setup",
         "authenticator/resend", "authenticator/confirm", "authenticator/disable");
     private static final String SETUP_COOKIE = "velode_identity_authenticator_setup";
@@ -79,16 +91,26 @@ class VelodeIdentityFilter extends HttpFilter {
     private final String appOrigin;
     private final String loginPage;
     private final String signedOutPage;
+    private final String ssoDomain;
+
+    VelodeIdentityFilter(VelodeIdentity identity, String appOrigin, String loginPage, String signedOutPage) {
+        this(identity, appOrigin, loginPage, signedOutPage, null);
+    }
 
     /**
      * @param loginPage path of the application's own sign-in page, as {@code velode.identity.login-page} gives it
      * @param signedOutPage path a sign-out leaves the browser at, as {@code velode.identity.signed-out-page} gives it
+     * @param ssoDomain domain the application shares its sign-in under, as {@code velode.identity.sso-domain} gives
+     *     it, or null when it shares none
      */
-    VelodeIdentityFilter(VelodeIdentity identity, String appOrigin, String loginPage, String signedOutPage) {
+    VelodeIdentityFilter(
+        VelodeIdentity identity, String appOrigin, String loginPage, String signedOutPage, String ssoDomain
+    ) {
         this.identity = identity;
         this.appOrigin = appOrigin;
         this.loginPage = loginPage;
         this.signedOutPage = signedOutPage;
+        this.ssoDomain = ssoDomain;
     }
 
     @Override
@@ -99,6 +121,7 @@ class VelodeIdentityFilter extends HttpFilter {
             case VelodeIdentity.OAUTH_CALLBACK_PATH -> oauthCallback(request, response);
             case WEBAUTHN_SCRIPT_PATH -> webAuthnScript(request, response);
             case LOGOUT_PATH -> logout(request, response);
+            case SSO_PATH -> sso(request, response);
             default -> {
                 if (path.startsWith(FLOW_PATH)) {
                     flow(path.substring(FLOW_PATH.length()), request, response);
@@ -214,9 +237,13 @@ class VelodeIdentityFilter extends HttpFilter {
         response.setHeader("Cache-Control", "no-store");
         // The address carries the provider's one-time code; no page reached from here may see it.
         response.setHeader("Referrer-Policy", "no-referrer");
+        if ("POST".equals(request.getMethod())) {
+            oauthFormPost(request, response);
+            return;
+        }
         if (!"GET".equals(request.getMethod())) {
-            response.setHeader("Allow", "GET");
-            response.sendError(HttpServletResponse.SC_METHOD_NOT_ALLOWED, "The provider returns with a GET");
+            response.setHeader("Allow", "GET, POST");
+            response.sendError(HttpServletResponse.SC_METHOD_NOT_ALLOWED, "The provider returns with a GET or a form");
             return;
         }
         Optional<FlowCookie> flow = flowCookie(request).filter(FlowCookie::fromProvider);
@@ -240,7 +267,7 @@ class VelodeIdentityFilter extends HttpFilter {
         String returnTo = flow.get().returnTo();
         switch (step.next()) {
             case DONE -> {
-                signedIn(step.session(), request, response);
+                signedIn(step.session(), request, response, true);
                 seeOther(response, request.getContextPath() + returnTo);
             }
             case TOTP, SECURITY_KEY -> {
@@ -254,6 +281,33 @@ class VelodeIdentityFilter extends HttpFilter {
             }
             default -> signInFailed(LoginStep.LOGIN_FAILED, request, response);
         }
+    }
+
+    /**
+     * A provider that answers with a form, as Apple does, posts it from its own site, and a {@code SameSite=Lax}
+     * cookie does not follow another site's form: the flow cookie is not here. The browser is sent back to this
+     * address with a GET, a navigation the cookie does follow, carrying only what the provider's return carries in
+     * an address. Nothing is decided here, so anybody's form gets no further than the same GET would.
+     */
+    private void oauthFormPost(HttpServletRequest request, HttpServletResponse response) {
+        String type = request.getContentType();
+        if (type == null || !type.toLowerCase(Locale.ROOT).startsWith("application/x-www-form-urlencoded")) {
+            signInFailed(LoginStep.LOGIN_FAILED, request, response);
+            return;
+        }
+        StringBuilder query = new StringBuilder();
+        for (String name : OAUTH_RETURN_PARAMETERS) {
+            String value = request.getParameter(name);
+            if (value != null && !value.isEmpty() && value.length() <= MAX_OAUTH_PARAMETER_LENGTH) {
+                query.append(query.isEmpty() ? "?" : "&").append(name).append('=')
+                    .append(URLEncoder.encode(value, StandardCharsets.UTF_8));
+            }
+        }
+        if (query.isEmpty()) {
+            signInFailed(LoginStep.LOGIN_FAILED, request, response);
+            return;
+        }
+        seeOther(response, request.getContextPath() + VelodeIdentity.OAUTH_CALLBACK_PATH + query);
     }
 
     /** Ends the flow and tells the sign-in page why, only ever with a code: nothing else of the request is echoed. */
@@ -278,12 +332,12 @@ class VelodeIdentityFilter extends HttpFilter {
     private void account(String step, HttpServletRequest request, HttpServletResponse response) throws IOException {
         response.setHeader("Cache-Control", "no-store");
         boolean post = "POST".equals(request.getMethod());
-        if (!ACCOUNT_STEPS.contains(step)) {
+        if (!ACCOUNT_STEPS.contains(step) && !KEY_STEPS.contains(step)) {
             json(response, HttpServletResponse.SC_NOT_FOUND, Map.of("error", "NOT_FOUND"));
             return;
         }
-        // The second factors are read with GET; every change is a POST.
-        if (SECOND_FACTOR_STEP.equals(step) == post) {
+        // The second factors and the keys are read with GET; every change is a POST.
+        if ((SECOND_FACTOR_STEP.equals(step) || SECURITY_KEYS_STEP.equals(step)) == post) {
             json(response, HttpServletResponse.SC_METHOD_NOT_ALLOWED, Map.of("error", "METHOD_NOT_ALLOWED"));
             return;
         }
@@ -296,9 +350,15 @@ class VelodeIdentityFilter extends HttpFilter {
             json(response, HttpServletResponse.SC_FORBIDDEN, Map.of("error", "CROSS_ORIGIN"));
             return;
         }
-        Map<String, Object> body = post ? body(request) : Map.of();
+        Map<String, Object> body = post
+            ? body(request, KEY_REGISTER_STEP.equals(step) ? MAX_CREDENTIAL_BODY_BYTES : MAX_BODY_BYTES)
+            : Map.of();
         if (body == null) {
             json(response, HttpServletResponse.SC_BAD_REQUEST, Map.of("error", "INVALID_REQUEST"));
+            return;
+        }
+        if (KEY_STEPS.contains(step)) {
+            securityKeys(step, body, request, response);
             return;
         }
         Optional<AuthenticatorSetup> setup = setupCookie(request);
@@ -318,6 +378,60 @@ class VelodeIdentityFilter extends HttpFilter {
             respond(step, result, request, response);
         } catch (IdentityUnavailableException exception) {
             json(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, Map.of("error", "IDENTITY_UNAVAILABLE"));
+        }
+    }
+
+    /**
+     * The signed-in user's security keys, for the application's own settings page: the list, what the browser needs
+     * to create one, the key it created, and removing one. Identity decides who may change them and when.
+     */
+    private void securityKeys(
+        String step, Map<String, Object> body, HttpServletRequest request, HttpServletResponse response
+    ) throws IOException {
+        try {
+            SecurityKeysStep result = switch (step) {
+                case SECURITY_KEYS_STEP -> identity.securityKeys(request);
+                case KEY_REGISTER_STEP -> identity.registerSecurityKey(
+                    request, text(body, "name"), text(body, "credential"));
+                case "security-keys/remove" -> identity.removeSecurityKey(request, keyId(text(body, "keyId")));
+                default -> identity.securityKeyRegistrationOptions(request);
+            };
+            if (result.failed()) {
+                json(response, accountStatus(result.error()), Map.of("error", result.error()));
+                return;
+            }
+            if (result.options() != null) {
+                // JSON text, as Identity wrote it: the page parses it and gives it to the browser.
+                json(response, HttpServletResponse.SC_OK, Map.of("options", result.options()));
+                return;
+            }
+            Map<String, Object> fields = new LinkedHashMap<>();
+            fields.put("available", result.available());
+            fields.put("keys", result.keys().stream().map(VelodeIdentityFilter::key).toList());
+            json(response, HttpServletResponse.SC_OK, fields);
+        } catch (IdentityUnavailableException exception) {
+            json(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, Map.of("error", IDENTITY_UNAVAILABLE));
+        }
+    }
+
+    private static Map<String, Object> key(SecurityKey key) {
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("id", key.id().toString());
+        fields.put("name", key.name());
+        fields.put("createdAt", key.createdAt().toString());
+        if (key.lastUsedAt() != null) {
+            fields.put("lastUsedAt", key.lastUsedAt().toString());
+        }
+        fields.put("usable", key.usable());
+        return fields;
+    }
+
+    /** The key a page names, or null for anything that names none: Identity then refuses the step. */
+    private static UUID keyId(String value) {
+        try {
+            return value == null ? null : UUID.fromString(value);
+        } catch (IllegalArgumentException exception) {
+            return null;
         }
     }
 
@@ -358,8 +472,12 @@ class VelodeIdentityFilter extends HttpFilter {
     private static int accountStatus(String error) {
         return switch (error) {
             case AccountStep.SIGNED_OUT, "INVALID_SESSION" -> HttpServletResponse.SC_UNAUTHORIZED;
-            case "INVALID_CODE", "INVALID_EMAIL_CODE", "VALIDATION_ERROR" -> HttpServletResponse.SC_BAD_REQUEST;
-            case "ALREADY_ENABLED", "NOT_ENABLED" -> HttpServletResponse.SC_CONFLICT;
+            case "INVALID_CODE", "INVALID_EMAIL_CODE", "VALIDATION_ERROR", "INVALID_CREDENTIAL", "INVALID_NAME",
+                "SECURITY_KEYS_UNAVAILABLE" -> HttpServletResponse.SC_BAD_REQUEST;
+            case "RECENT_AUTHENTICATION_REQUIRED" -> HttpServletResponse.SC_FORBIDDEN;
+            case "KEY_NOT_FOUND" -> HttpServletResponse.SC_NOT_FOUND;
+            case "ALREADY_ENABLED", "NOT_ENABLED", "ALREADY_REGISTERED", "TOO_MANY_KEYS", "ADMIN_FACTOR_REQUIRED" ->
+                HttpServletResponse.SC_CONFLICT;
             case "SETUP_EXPIRED" -> HttpServletResponse.SC_GONE;
             case "LOCKED" -> LOCKED;
             case "RATE_LIMITED" -> TOO_MANY_REQUESTS;
@@ -406,7 +524,7 @@ class VelodeIdentityFilter extends HttpFilter {
             return;
         }
         if (step.next() == LoginStep.Next.DONE) {
-            signedIn(step.session(), request, response);
+            signedIn(step.session(), request, response, true);
         } else {
             response.addCookie(cookie(FLOW_COOKIE, new FlowCookie(step.flow(), null, null).value(), FLOW_TTL, request));
         }
@@ -441,11 +559,83 @@ class VelodeIdentityFilter extends HttpFilter {
         }
     }
 
-    /** The user's session goes in its cookie and the flow that led to it ends. */
-    private static void signedIn(IdentitySession session, HttpServletRequest request, HttpServletResponse response) {
+    /**
+     * The user's session goes in its cookie and the flow that led to it ends.
+     *
+     * @param share whether the user just signed in here, so that the sign-in may be shared under
+     *     {@code velode.identity.sso-domain}; a session that came from a shared sign-in starts no other
+     */
+    private void signedIn(
+        IdentitySession session, HttpServletRequest request, HttpServletResponse response, boolean share
+    ) {
         Duration lifetime = Duration.between(Instant.now(), session.expiresAt());
         response.addCookie(cookie(VelodeIdentity.SESSION_COOKIE, session.token(), lifetime, request));
         response.addCookie(cookie(FLOW_COOKIE, "", Duration.ZERO, request));
+        if (!share || ssoDomain == null) {
+            return;
+        }
+        try {
+            identity.shareSignIn(session, Browser.of(request)).ifPresent(shared -> response.addCookie(
+                ssoCookie(shared.token(), Duration.between(Instant.now(), shared.expiresAt()))));
+        } catch (IdentityUnavailableException exception) {
+            // The user is signed in to this application all the same; the others ask for their own sign-in.
+        }
+    }
+
+    /**
+     * Signs the browser in with the sign-in it shares under {@code velode.identity.sso-domain}, when it holds one,
+     * and sends it on to {@code returnTo}; otherwise to the application's sign-in page, which goes on from there.
+     * The application sends a browser here when it has no session, once: this address never leads back to itself.
+     * Another site that sends a browser here signs its user in as themselves, which is what the cookie is for.
+     */
+    private void sso(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        response.setHeader("Cache-Control", "no-store");
+        if (!"GET".equals(request.getMethod())) {
+            response.setHeader("Allow", "GET");
+            response.sendError(HttpServletResponse.SC_METHOD_NOT_ALLOWED, "A shared sign-in is used with a GET");
+            return;
+        }
+        String asked = localPath(request.getParameter(RETURN_PARAMETER));
+        String returnTo = asked.length() > MAX_RETURN_TO_LENGTH ? HOME : asked;
+        String error = null;
+        try {
+            if (identity.currentUser(request).isPresent()) {
+                seeOther(response, request.getContextPath() + returnTo);
+                return;
+            }
+            String token = cookieValue(request, SSO_COOKIE);
+            if (ssoDomain != null && !token.isEmpty()) {
+                LoginStep step = identity.signInWithSharedSignIn(token, Browser.of(request));
+                if (!step.failed() && step.next() == LoginStep.Next.DONE) {
+                    signedIn(step.session(), request, response, false);
+                    seeOther(response, request.getContextPath() + returnTo);
+                    return;
+                }
+                if (LoginStep.INVALID_SSO_SESSION.equals(step.error())) {
+                    // The shared sign-in ended; the cookie would only be refused again.
+                    response.addCookie(ssoCookie("", Duration.ZERO));
+                } else if ("ACCESS_DENIED".equals(step.error())) {
+                    error = step.error();
+                }
+            }
+        } catch (IdentityUnavailableException exception) {
+            // The sign-in page tells the user when Identity cannot be reached.
+        }
+        seeOther(response, request.getContextPath() + loginPage
+            + "?" + RETURN_PARAMETER + "=" + URLEncoder.encode(returnTo, StandardCharsets.UTF_8)
+            + (error == null ? "" : "&error=" + error));
+    }
+
+    /** Every application under the domain reads it, so it is for the whole domain; scripts never read it. */
+    private Cookie ssoCookie(String value, Duration lifetime) {
+        Cookie cookie = new Cookie(SSO_COOKIE, value);
+        cookie.setHttpOnly(true);
+        cookie.setSecure(true);
+        cookie.setDomain(ssoDomain);
+        cookie.setPath("/");
+        cookie.setMaxAge((int) Math.max(0, lifetime.toSeconds()));
+        cookie.setAttribute("SameSite", "Lax");
+        return cookie;
     }
 
     private static int status(String error) {
@@ -498,7 +688,7 @@ class VelodeIdentityFilter extends HttpFilter {
             return Map.of();
         }
         try {
-            return new BasicJsonParser().parseMap(text);
+            return IdentityClient.parse(text);
         } catch (JsonParseException exception) {
             return null;
         }
@@ -541,6 +731,10 @@ class VelodeIdentityFilter extends HttpFilter {
             }
         }
         response.addCookie(cookie(VelodeIdentity.SESSION_COOKIE, "", Duration.ZERO, request));
+        if (ssoDomain != null) {
+            // Identity ended the shared sign-in with the session; without its cookie no application tries it again.
+            response.addCookie(ssoCookie("", Duration.ZERO));
+        }
         seeOther(response, request.getContextPath() + signedOutPage);
     }
 

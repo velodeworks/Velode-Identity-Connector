@@ -9,6 +9,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -19,6 +20,9 @@ import org.springframework.boot.json.JsonParseException;
  * Sends the connector's JSON calls to one organization of Identity.
  */
 class IdentityClient {
+
+    /** Stands for a JSON null while the basic parser reads the text; no answer holds it. */
+    private static final String JSON_NULL = "__velode_identity_json_null__";
 
     private static final String KEY_HEADER = "X-Server-Connection-Key";
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
@@ -127,7 +131,7 @@ class IdentityClient {
         }
         Map<String, Object> body;
         try {
-            body = new BasicJsonParser().parseMap(text);
+            body = parse(text);
         } catch (JsonParseException exception) {
             // A proxy in front of Identity answered; only the status is meaningful.
             return Map.of();
@@ -140,8 +144,61 @@ class IdentityClient {
     }
 
     /**
-     * A flat object: booleans as they are, lists as arrays of escaped text and every other value as escaped text,
-     * which is all the connector writes.
+     * Reads a JSON object. Spring's basic parser, the one every application has, reads a JSON null as the text
+     * "null", which nobody could tell from that word; here a null field is an absent one, at any depth.
+     */
+    static Map<String, Object> parse(String text) {
+        Map<String, Object> parsed = new LinkedHashMap<>();
+        new BasicJsonParser().parseMap(nullsMarked(text)).forEach((name, value) -> {
+            if (!JSON_NULL.equals(value)) {
+                parsed.put(name, withoutNulls(value));
+            }
+        });
+        return parsed;
+    }
+
+    /** Outside a text, the letters of null are only ever that literal. */
+    private static String nullsMarked(String json) {
+        StringBuilder marked = new StringBuilder(json.length());
+        boolean inText = false;
+        int index = 0;
+        while (index < json.length()) {
+            char character = json.charAt(index);
+            if (!inText && json.startsWith("null", index)) {
+                marked.append('"').append(JSON_NULL).append('"');
+                index += 4;
+            } else if (inText && character == '\\' && index + 1 < json.length()) {
+                marked.append(character).append(json.charAt(index + 1));
+                index += 2;
+            } else {
+                // A quotation mark opens a text or, not being escaped, closes it.
+                inText = inText != (character == '"');
+                marked.append(character);
+                index++;
+            }
+        }
+        return marked.toString();
+    }
+
+    private static Object withoutNulls(Object value) {
+        if (value instanceof Map<?, ?> object) {
+            Map<String, Object> kept = new LinkedHashMap<>();
+            object.forEach((name, field) -> {
+                if (!JSON_NULL.equals(field)) {
+                    kept.put(String.valueOf(name), withoutNulls(field));
+                }
+            });
+            return kept;
+        }
+        if (value instanceof List<?> values) {
+            return values.stream().filter(element -> !JSON_NULL.equals(element)).map(IdentityClient::withoutNulls).toList();
+        }
+        return value;
+    }
+
+    /**
+     * An object: booleans as they are, lists as arrays, objects inside them as objects and every other value as
+     * escaped text, which is all the connector writes.
      */
     static String json(Map<String, ?> body) {
         return body.entrySet().stream()
@@ -152,6 +209,11 @@ class IdentityClient {
     private static String value(Object value) {
         if (value instanceof Boolean flag) {
             return flag.toString();
+        }
+        if (value instanceof Map<?, ?> object) {
+            return object.entrySet().stream()
+                .map(entry -> '"' + escape(String.valueOf(entry.getKey())) + "\":" + value(entry.getValue()))
+                .collect(Collectors.joining(",", "{", "}"));
         }
         if (value instanceof Collection<?> values) {
             return values.stream().map(IdentityClient::value).collect(Collectors.joining(",", "[", "]"));
@@ -194,6 +256,13 @@ class IdentityClient {
         List<String> texts(String field) {
             return data.get(field) instanceof List<?> values
                 ? values.stream().filter(String.class::isInstance).map(String.class::cast).toList()
+                : List.of();
+        }
+
+        /** The objects of an array field; empty when the field is missing or not an array. */
+        List<Map<?, ?>> objects(String field) {
+            return data.get(field) instanceof List<?> values
+                ? values.stream().filter(Map.class::isInstance).<Map<?, ?>>map(Map.class::cast).toList()
                 : List.of();
         }
     }

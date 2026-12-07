@@ -101,6 +101,8 @@ sends the browser nowhere.
 | `/login-flow/passkey` | `flowId`, `flowSecret`, `credential` | `next: DONE` with a session |
 | `/login-flow/oauth-start` | `provider`, `redirectUri`, `turnstileToken`? | `next: OAUTH_REDIRECT`, `flowId`, `flowSecret`, `authorizationUrl` |
 | `/login-flow/oauth-callback` | `flowId`, `flowSecret`, `state`?, `code`?, `error`?, `iss`? | `next: TOTP` or `SECURITY_KEY` with `methods`, or `next: DONE` with a session |
+| `/login-flow/sso-start` | `token`, `ssoDomain` | `ssoToken`, `expiresAt` |
+| `/login-flow/sso` | `ssoToken`, `ssoDomain` | `next: DONE` with a session |
 
 Every step but `options` also carries `clientAddress`, the browser's address, to which Identity applies its limits
 and lockouts, and `userAgent`, what the browser calls itself (512 characters at most), which Identity records with
@@ -113,6 +115,16 @@ passes both through unread. `/login-flow/options` also answers `passkeys`, wheth
 sign-in. Error codes include `INVALID_CODE`, `TURNSTILE_REJECTED`, `VALIDATION_ERROR`, `ACCESS_DENIED`,
 `LOCKED` and `RATE_LIMITED`.
 
+### Shared Sign-In
+
+With `velode.identity.sso-domain` set, the connector posts the token of a `DONE` session to `sso-start` right after
+the sign-in. Identity shares only a session fresh from a sign-in of its own, under a domain the application lives
+under and the organization lists, and answers `400 SSO_UNAVAILABLE` otherwise, which the connector ignores: the
+user is signed in to the application all the same. `sso` trades the token the domain's cookie holds for a session
+of this application; `401 INVALID_SSO_SESSION` means the shared sign-in is over, and the connector drops the
+cookie, and `403 ACCESS_DENIED` that this application does not admit its user. `/session/revoke` on any session
+that shares the sign-in ends it and the sessions of the other applications that came from it.
+
 ### Provider Sign-In
 
 `providers` lists the registration ids, such as `google`, of the providers the organization has turned on with
@@ -122,7 +134,8 @@ and must be the application's own exactly. `authorizationUrl` is the provider's 
 PKCE challenge of a flow Identity keeps for ten minutes; the connector sends the browser there only over HTTPS.
 
 The provider returns the browser to the callback, and the connector forwards its `state`, `code`, `error` and `iss`
-parameters to `oauth-callback` as they are. Identity uses the flow once, compares the state in constant time, trades
+parameters to `oauth-callback` as they are. A provider that returns with a form is first sent back to the callback
+with a GET, so that the flow cookie comes with it. Identity uses the flow once, compares the state in constant time, trades
 the code with the provider itself, since it holds the client secret, and applies the same account, lockout,
 second-factor and access rules as its own provider sign-in. `TOTP` keeps the same flow for `/login-flow/totp`. As
 with the other steps, the connector calls `/verify` with a `DONE` session's token before handing it to the
@@ -142,11 +155,22 @@ state, without saying which), `OAUTH_CANCELLED`, `OAUTH_FAILED`, `UNKNOWN_EMAIL`
 | `/account/authenticator/resend` | `token`, `setupId`, `manualKey` | `authenticator`, `securityKeys` |
 | `/account/authenticator/confirm` | `token`, `setupId`, `manualKey`, `emailCode`, `code` | `authenticator`, `securityKeys` |
 | `/account/authenticator/disable` | `token`, `code` | `authenticator`, `securityKeys` |
+| `/account/security-keys` | `token` | `available`, `keys` |
+| `/account/security-keys/registration-options` | `token` | `options` |
+| `/account/security-keys/register` | `token`, `name`, `credential` | `available`, `keys` |
+| `/account/security-keys/remove` | `token`, `keyId` | `available`, `keys` |
 
 `token` is the user's session in this application, checked as `/verify` checks it (`401 INVALID_SESSION`
 otherwise). Each step also carries `clientAddress` and `userAgent`, as the sign-in steps do. Identity keeps only hashes of a setup's key and mailed code, so the connector keeps the key and sends it
 back. Error codes include `INVALID_EMAIL_CODE`, `INVALID_CODE`, `SETUP_EXPIRED`, `ALREADY_ENABLED`, `NOT_ENABLED`,
 `LOCKED`, `RATE_LIMITED` and `MAIL_UNAVAILABLE`.
+
+A key is `id`, `name`, `createdAt`, `lastUsedAt` when it has signed in, and `usable`, whether it signs on this
+application's pages. `options` is the JSON text of a WebAuthn `PublicKeyCredentialCreationOptionsJSON` and
+`credential` the JSON text of the browser's answer. Identity adds and removes a key only for a session that came
+from a sign-in a short while ago (`403 RECENT_AUTHENTICATION_REQUIRED`). Other error codes include
+`SECURITY_KEYS_UNAVAILABLE`, `INVALID_NAME`, `INVALID_CREDENTIAL`, `ALREADY_REGISTERED`, `TOO_MANY_KEYS`,
+`ADMIN_FACTOR_REQUIRED` and `KEY_NOT_FOUND`.
 
 Before handing a `DONE` session to the application, the connector calls `/verify` with its token and accepts it only
 when Identity names the same user.

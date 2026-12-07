@@ -8,6 +8,8 @@ import com.velode.identity.connector.VelodeIdentity.LoginFlow;
 import com.velode.identity.connector.VelodeIdentity.LoginOptions;
 import com.velode.identity.connector.VelodeIdentity.LoginStep;
 import com.velode.identity.connector.VelodeIdentity.OAuthStart;
+import com.velode.identity.connector.VelodeIdentity.SecurityKey;
+import com.velode.identity.connector.VelodeIdentity.SharedSignIn;
 import jakarta.servlet.http.Cookie;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -59,9 +61,30 @@ class VelodeIdentityFilterTest {
     private static final String CREDENTIAL = "{\"id\":\"AQID\",\"rawId\":\"AQID\",\"type\":\"public-key\",\"response\":"
         + "{\"clientDataJSON\":\"e30\",\"authenticatorData\":\"AA\",\"signature\":\"MEUC\"},\"clientExtensionResults\":{}}";
     private static final String SCRIPT_PATH = "/velode-identity/webauthn.js";
+    private static final String SSO_COOKIE = "__Secure-velode_identity_sso";
+    private static final String SSO_DOMAIN = "velode.io";
+    private static final String SSO_TOKEN = "T".repeat(43);
+    private static final Duration SSO_LIFETIME = Duration.ofDays(3);
+    private static final UUID KEY_ID = UUID.fromString("3f2b8a54-6c1d-4e7f-9a0b-1c2d3e4f5a6b");
+    private static final UUID OTHER_KEY_ID = UUID.fromString("9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a");
+    private static final UUID NEW_KEY_ID = UUID.fromString("5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d");
+    private static final Instant KEY_CREATED = Instant.parse("2026-11-02T09:30:00Z");
+    private static final Instant KEY_USED = Instant.parse("2026-12-01T18:45:10Z");
+    private static final Instant OLD_KEY_CREATED = Instant.parse("2025-03-14T12:00:00Z");
+    /** What a browser creates a key from, as Identity writes it. */
+    private static final String REGISTRATION_OPTIONS = "{\"rp\":{\"id\":\"velode.io\",\"name\":\"Velode\"},"
+        + "\"user\":{\"id\":\"dXNlcg\",\"name\":\"user@velode.io\",\"displayName\":\"user@velode.io\"},"
+        + "\"challenge\":\"Y2hhbGxlbmdl\",\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7}],"
+        + "\"excludeCredentials\":[{\"type\":\"public-key\",\"id\":\"AQID\"}]}";
+    /** The key a browser created, as the script sends it. */
+    private static final String NEW_CREDENTIAL = "{\"id\":\"CgsM\",\"rawId\":\"CgsM\",\"type\":\"public-key\",\"response\":"
+        + "{\"clientDataJSON\":\"e30\",\"attestationObject\":\"o2NmbXQ\",\"transports\":[\"usb\"]}}";
 
     private final StubIdentity identity = new StubIdentity();
     private final VelodeIdentityFilter filter = new VelodeIdentityFilter(identity, APP_ORIGIN, "/sign-in", "/");
+    /** The same application, sharing its sign-in under the domain it is served under. */
+    private final VelodeIdentityFilter sharing =
+        new VelodeIdentityFilter(identity, APP_ORIGIN, "/sign-in", "/", SSO_DOMAIN);
 
     /**
      * The browser is never sent to Identity, so the addresses that sent it there and received it back are not the
@@ -728,17 +751,27 @@ class VelodeIdentityFilterTest {
         assertThat(failed.getHeader("Location")).isEqualTo("/sign-in?error=LOGIN_FAILED");
     }
 
-    @Test
-    void should_RefuseProviderReturn_when_ItIsNotAGet() throws Exception {
-        MockHttpServletRequest posted = oauthCallback(startedFlow("/calendar"), "done-code");
-        posted.setMethod("POST");
+    /** A provider returns with a GET or with a form: nothing else is its return, whatever it carries. */
+    @ParameterizedTest
+    @CsvSource({"PUT, ''", "DELETE, ''", "PATCH, ''", "HEAD, ''", "OPTIONS, ''", "TRACE, ''", "PUT, /lista"})
+    void should_RefuseProviderReturn_when_ItIsNeitherAGetNorAForm(String method, String contextPath) throws Exception {
+        MockFilterChain chain = new MockFilterChain();
+        MockHttpServletRequest sent = under(contextPath, oauthCallback(startedFlow("/calendar"), "done-code"));
+        sent.setMethod(method);
+        sent.setContentType("application/x-www-form-urlencoded");
+        MockHttpServletResponse refused = new MockHttpServletResponse();
 
-        MockHttpServletResponse refused = send(posted);
+        sharing.doFilter(sent, refused, chain);
 
+        assertThat(chain.getRequest()).isNull();
         assertThat(refused.getStatus()).isEqualTo(405);
-        assertThat(refused.getHeader("Allow")).isEqualTo("GET");
-        assertThat(refused.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(refused.getHeader("Allow")).isEqualTo("GET, POST");
+        assertThat(refused.getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(refused.getHeader("Referrer-Policy")).isEqualTo("no-referrer");
+        assertThat(refused.getHeader("Location")).isNull();
+        assertThat(refused.getCookies()).isEmpty();
         assertThat(identity.oauthCallbacks).isEmpty();
+        assertThat(identity.shared).isEmpty();
     }
 
     /**
@@ -1227,16 +1260,27 @@ class VelodeIdentityFilterTest {
         String script = new String(served.getContentAsByteArray(), StandardCharsets.UTF_8);
         assertThat(script).isNotBlank().doesNotContain("\ufffd")
             .containsPattern("(globalThis|window|self)\\.VelodeIdentityKeys\\s*=")
-            .contains("securityKey(", "passkey(", "supported", "navigator.credentials.get")
+            .contains("securityKey(", "passkey(", "register(", "supported", "navigator.credentials.get",
+                "navigator.credentials.create")
             .doesNotContain("http://", "https://");
         Set<String> called = new LinkedHashSet<>();
-        Matcher step = Pattern.compile("[\"'](/flow/[^\"']*)[\"']").matcher(script);
+        Matcher step = Pattern.compile("[\"'](/(?:flow|account)/[^\"']*)[\"']").matcher(script);
         while (step.find()) {
             called.add(step.group(1));
         }
         assertThat(called).containsExactlyInAnyOrder(
-            "/flow/security-key-options", "/flow/security-key", "/flow/passkey-options", "/flow/passkey");
+            "/flow/security-key-options", "/flow/security-key", "/flow/passkey-options", "/flow/passkey",
+            "/account/security-keys/registration-options", "/account/security-keys/register");
         for (String path : called) {
+            if (path.startsWith("/account/")) {
+                // The two steps that add a key are the settings page's, and take the session of its user.
+                MockHttpServletResponse answered = send(keysRequest("POST", path.substring("/account/".length()),
+                    "{\"name\":\"Desk key\",\"credential\":" + quoted(NEW_CREDENTIAL) + "}"));
+
+                assertThat(answered.getStatus()).as(path).isEqualTo(200);
+                assertThat(json(answered)).as(path).doesNotContainKey("error");
+                continue;
+            }
             String name = path.substring("/flow/".length());
             MockHttpServletResponse answered = send(
                 flowStep(name, "{\"credential\":" + quoted(CREDENTIAL) + "}", flowCookie(flowOf(name))));
@@ -1244,6 +1288,8 @@ class VelodeIdentityFilterTest {
             assertThat(answered.getStatus()).as(path).isEqualTo(200);
             assertThat(json(answered)).as(path).containsKey("next");
         }
+        assertThat(identity.keySteps).containsExactlyInAnyOrder(
+            "registration-options", "register Desk key " + NEW_CREDENTIAL);
     }
 
     /** The script is only read: anything else is refused before it is served, and never reaches the application. */
@@ -1283,6 +1329,1260 @@ class VelodeIdentityFilterTest {
         assertThat(chain.getRequest()).isSameAs(request);
         assertThat(response.getContentAsByteArray()).isEmpty();
         assertThat(response.getHeaderNames()).isEmpty();
+    }
+
+    /**
+     * The settings page lists the signed-in user's security keys through the connector: each key with what the page
+     * shows of it, a last use only for a key that has signed in, and whether this application can add one.
+     */
+    @Test
+    void should_ListTheSignedInUsersSecurityKeys() throws Exception {
+        MockHttpServletResponse listed = send(keysRequest("GET", "security-keys", null));
+
+        assertThat(listed.getStatus()).isEqualTo(200);
+        assertThat(listed.getContentAsString()).isEqualTo("{\"available\":true,\"keys\":["
+            + "{\"id\":\"" + KEY_ID + "\",\"name\":\"Office key\",\"createdAt\":\"2026-11-02T09:30:00Z\","
+            + "\"lastUsedAt\":\"2026-12-01T18:45:10Z\",\"usable\":true},"
+            + "{\"id\":\"" + OTHER_KEY_ID + "\",\"name\":\"Old laptop\",\"createdAt\":\"2025-03-14T12:00:00Z\","
+            + "\"usable\":false}]}");
+        assertThat(listed.getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(listed.getHeader("X-Content-Type-Options")).isEqualTo("nosniff");
+        assertThat(listed.getCookies()).isEmpty();
+        assertThat(json(listed)).containsOnlyKeys("available", "keys").containsEntry("available", true);
+        assertThat(keysOf(listed)).extracting(key -> key.get("usable")).containsExactly(true, false);
+        assertThat(keysOf(listed).get(1)).doesNotContainKey("lastUsedAt");
+        assertThat(identity.keySteps).containsExactly("list");
+        assertThat(identity.keyCallers).containsExactly(SESSION_TOKEN + " " + BROWSER_ADDRESS + " " + USER_AGENT);
+    }
+
+    /** A user without keys has an empty list, and the page still learns whether this application can add one. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void should_ListNoKeysAndSayWhetherOneCanBeAdded_when_TheUserHasNone(boolean available) throws Exception {
+        identity.keys = List.of();
+        identity.keysAvailable = available;
+
+        MockHttpServletResponse listed = send(keysRequest("GET", "security-keys", null));
+
+        assertThat(listed.getStatus()).isEqualTo(200);
+        assertThat(listed.getContentAsString()).isEqualTo("{\"available\":" + available + ",\"keys\":[]}");
+        assertThat(json(listed)).containsEntry("available", available).containsEntry("keys", List.of());
+    }
+
+    /**
+     * What the browser creates a key from reaches the page as the JSON text Identity wrote, alone: the page parses
+     * it and hands it to the browser.
+     */
+    @Test
+    void should_GiveThePageWhatTheBrowserCreatesAKeyFrom() throws Exception {
+        MockHttpServletResponse offered = send(keysRequest("POST", "security-keys/registration-options", "{}"));
+
+        assertThat(offered.getStatus()).isEqualTo(200);
+        assertThat(offered.getContentAsString()).isEqualTo("{\"options\":" + quoted(REGISTRATION_OPTIONS) + "}");
+        assertThat(json(offered)).containsOnlyKeys("options").containsEntry("options", REGISTRATION_OPTIONS);
+        assertThat(offered.getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(offered.getCookies()).isEmpty();
+        assertThat(identity.keySteps).containsExactly("registration-options");
+        assertThat(identity.keyCallers).containsExactly(SESSION_TOKEN + " " + BROWSER_ADDRESS + " " + USER_AGENT);
+
+        // The page need not send a body to ask for them.
+        assertThat(send(keysRequest("POST", "security-keys/registration-options", "")).getStatus()).isEqualTo(200);
+    }
+
+    /** The key the browser created is added under the name the page gives it, and the page is given the list again. */
+    @Test
+    void should_AddTheKeyTheBrowserCreatedAndAnswerTheList() throws Exception {
+        MockHttpServletResponse added = send(keysRequest("POST", "security-keys/register",
+            "{\"name\":\"Desk key\",\"credential\":" + quoted(NEW_CREDENTIAL) + ",\"keyId\":\"" + KEY_ID + "\"}"));
+
+        assertThat(added.getStatus()).isEqualTo(200);
+        assertThat(json(added)).containsOnlyKeys("available", "keys").containsEntry("available", true);
+        assertThat(keysOf(added)).extracting(key -> key.get("name"))
+            .containsExactly("Office key", "Old laptop", "Desk key");
+        assertThat(keysOf(added).get(2)).isEqualTo(Map.of("id", NEW_KEY_ID.toString(), "name", "Desk key",
+            "createdAt", "2026-12-01T18:45:10Z", "usable", true));
+        assertThat(added.getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(added.getCookies()).isEmpty();
+        assertThat(identity.keySteps).containsExactly("register Desk key " + NEW_CREDENTIAL);
+        assertThat(identity.keyCallers).containsExactly(SESSION_TOKEN + " " + BROWSER_ADDRESS + " " + USER_AGENT);
+    }
+
+    /** Only text is a name or a credential: anything else the page sends in their place is passed as none. */
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"name\":7,\"credential\":{\"id\":\"CgsM\"}}",
+        "{\"name\":[\"Desk key\"],\"credential\":[\"{}\"]}", "{\"Name\":\"Desk key\",\"Credential\":\"{}\"}",
+        "{\"keyId\":\"Desk key\"}", ""})
+    void should_PassNoNameOrCredential_when_ThePageSendsNoneAsText(String body) throws Exception {
+        MockHttpServletResponse refused = send(keysRequest("POST", "security-keys/register", body));
+
+        assertThat(refused.getStatus()).isEqualTo(400);
+        assertThat(refused.getContentAsString()).isEqualTo("{\"error\":\"INVALID_NAME\"}");
+        assertThat(identity.keySteps).containsExactly("register null null");
+    }
+
+    /** The page names the key to remove by its id, and is given the list without it. */
+    @Test
+    void should_RemoveTheKeyThePageNamesAndAnswerTheList() throws Exception {
+        MockHttpServletResponse removed = send(keysRequest("POST", "security-keys/remove",
+            "{\"keyId\":\"" + KEY_ID.toString().toUpperCase(java.util.Locale.ROOT) + "\",\"name\":\"Office key\"}"));
+
+        assertThat(removed.getStatus()).isEqualTo(200);
+        assertThat(removed.getContentAsString()).isEqualTo("{\"available\":true,\"keys\":[{\"id\":\"" + OTHER_KEY_ID
+            + "\",\"name\":\"Old laptop\",\"createdAt\":\"2025-03-14T12:00:00Z\",\"usable\":false}]}");
+        assertThat(removed.getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(removed.getCookies()).isEmpty();
+        assertThat(identity.keySteps).containsExactly("remove " + KEY_ID);
+        assertThat(identity.keyCallers).containsExactly(SESSION_TOKEN + " " + BROWSER_ADDRESS + " " + USER_AGENT);
+
+        MockHttpServletResponse again = send(keysRequest("POST", "security-keys/remove", "{\"keyId\":\"" + KEY_ID + "\"}"));
+        assertThat(again.getStatus()).isEqualTo(404);
+        assertThat(again.getContentAsString()).isEqualTo("{\"error\":\"KEY_NOT_FOUND\"}");
+    }
+
+    /** Whatever is not the id of a key is sent to Identity as no key, which Identity refuses. */
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"keyId\":\"\"}", "{\"keyId\":\" \"}", "{\"keyId\":\"not-a-uuid\"}",
+        "{\"keyId\":\"ID0\"}", "{\"keyId\":\" ID\"}", "{\"keyId\":\"ID \"}", "{\"keyId\":\"{ID}\"}",
+        "{\"keyId\":\"urn:uuid:ID\"}", "{\"keyId\":7}", "{\"keyId\":[\"ID\"]}", "{\"keyId\":{\"id\":\"ID\"}}",
+        "{\"keyId\":null}", "{\"id\":\"ID\"}", "{\"KeyId\":\"ID\"}", "{\"name\":\"Office key\"}"})
+    void should_NameNoKey_when_ThePageSendsNoneThatIsAnId(String body) throws Exception {
+        MockHttpServletResponse refused = send(keysRequest("POST", "security-keys/remove",
+            body.replace("ID", KEY_ID.toString())));
+
+        assertThat(refused.getStatus()).isEqualTo(404);
+        assertThat(refused.getContentAsString()).isEqualTo("{\"error\":\"KEY_NOT_FOUND\"}");
+        assertThat(identity.keySteps).containsExactly("remove null");
+        assertThat(identity.keys).hasSize(2);
+    }
+
+    /**
+     * The steps on the user's keys take what the other account steps take: the list is read with a GET, every change
+     * is a POST with a JSON body, and nothing else reaches Identity.
+     */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "POST   | security-keys                      | application/json | {}  | 405 | METHOD_NOT_ALLOWED",
+        "GET    | security-keys/registration-options | application/json | {}  | 405 | METHOD_NOT_ALLOWED",
+        "GET    | security-keys/register             | application/json | {}  | 405 | METHOD_NOT_ALLOWED",
+        "GET    | security-keys/remove               | application/json | {}  | 405 | METHOD_NOT_ALLOWED",
+        "PUT    | security-keys/register             | application/json | {}  | 405 | METHOD_NOT_ALLOWED",
+        "DELETE | security-keys/remove               | application/json | {}  | 405 | METHOD_NOT_ALLOWED",
+        "PATCH  | security-keys/remove               | application/json | {}  | 405 | METHOD_NOT_ALLOWED",
+        "HEAD   | security-keys/registration-options | application/json | {}  | 405 | METHOD_NOT_ALLOWED",
+        "POST   | security-keys/registration-options | text/plain       | {}  | 415 | JSON_REQUIRED",
+        "POST   | security-keys/registration-options |                  | {}  | 415 | JSON_REQUIRED",
+        "POST   | security-keys/register | application/x-www-form-urlencoded | name=a&credential=b | 415 | JSON_REQUIRED",
+        "POST   | security-keys/register             | multipart/form-data | {} | 415 | JSON_REQUIRED",
+        "POST   | security-keys/register             | text/json        | {}  | 415 | JSON_REQUIRED",
+        "POST   | security-keys/remove               | text/plain       | {\"keyId\":\"x\"} | 415 | JSON_REQUIRED",
+        "POST   | security-keys/remove               |                  | {\"keyId\":\"x\"} | 415 | JSON_REQUIRED",
+        "POST   | security-keys/registration-options | application/json | []  | 400 | INVALID_REQUEST",
+        "POST   | security-keys/register             | application/json | name=a&credential=b | 400 | INVALID_REQUEST",
+        "POST   | security-keys/register             | application/json | [\"name\",\"credential\"] | 400 | INVALID_REQUEST",
+        "POST   | security-keys/remove               | application/json | [\"x\"] | 400 | INVALID_REQUEST",
+        "POST   | security-keys/remove               | application/json | keyId=x | 400 | INVALID_REQUEST",
+        "POST   | security-keys/                     | application/json | {}  | 404 | NOT_FOUND",
+        "GET    | security-keys/                     | application/json | {}  | 404 | NOT_FOUND",
+        "POST   | security-keys/other                | application/json | {}  | 404 | NOT_FOUND",
+        "POST   | security-keys/add                  | application/json | {}  | 404 | NOT_FOUND",
+        "POST   | security-keys/register/            | application/json | {}  | 404 | NOT_FOUND",
+        "POST   | security-keys/registration-options/x | application/json | {} | 404 | NOT_FOUND",
+        "POST   | security-keys/remove/x             | application/json | {}  | 404 | NOT_FOUND",
+        "DELETE | security-keys/x                    | application/json | {}  | 404 | NOT_FOUND",
+        "POST   | security-key                       | application/json | {}  | 404 | NOT_FOUND",
+        "GET    | security-key                       | application/json | {}  | 404 | NOT_FOUND",
+        "GET    | Security-Keys                      | application/json | {}  | 404 | NOT_FOUND",
+        "POST   | security-keys/Register             | application/json | {}  | 404 | NOT_FOUND",
+        "POST   | passkeys/register                  | application/json | {}  | 404 | NOT_FOUND"
+    })
+    void should_RefuseSecurityKeysRequestsThatAreNotItsOwnJsonSteps(
+        String method, String step, String contentType, String body, int status, String error
+    ) throws Exception {
+        MockHttpServletRequest request = keysRequest(method, step, body);
+        request.setContentType(contentType);
+
+        MockHttpServletResponse refused = send(request);
+
+        assertThat(refused.getStatus()).isEqualTo(status);
+        assertThat(refused.getContentAsString()).isEqualTo("{\"error\":\"" + error + "\"}");
+        assertThat(refused.getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(refused.getCookies()).isEmpty();
+        assertThat(identity.keySteps).isEmpty();
+        assertThat(identity.keys).hasSize(2);
+    }
+
+    /**
+     * Adding or removing a key changes who can sign in, so another site that makes a browser send the step, with the
+     * user's session cookie, is refused before Identity hears of it. The application's own page is not.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"security-keys/registration-options", "security-keys/register", "security-keys/remove"})
+    void should_RefuseSecurityKeysSteps_when_AnotherSiteSendsThem(String step) throws Exception {
+        String body = "{\"name\":\"Desk key\",\"credential\":" + quoted(NEW_CREDENTIAL) + ",\"keyId\":\"" + KEY_ID + "\"}";
+        for (String[] header : new String[][] {
+            {"Sec-Fetch-Site", "cross-site"}, {"Sec-Fetch-Site", "same-site"}, {"Origin", "https://evil.example"},
+            {"Origin", "null"}, {"Origin", "http://lista.velode.io"}, {"Origin", "https://lista.velode.io.evil.example"},
+            {"Origin", "https://lista.velode.io:8443"}
+        }) {
+            MockHttpServletRequest forged = keysRequest("POST", step, body);
+            forged.addHeader(header[0], header[1]);
+
+            MockHttpServletResponse refused = send(forged);
+
+            assertThat(refused.getStatus()).as(header[1]).isEqualTo(403);
+            assertThat(refused.getContentAsString()).as(header[1]).isEqualTo("{\"error\":\"CROSS_ORIGIN\"}");
+            assertThat(refused.getCookies()).as(header[1]).isEmpty();
+        }
+        // A site that names itself is refused whatever the browser says of where the request came from.
+        MockHttpServletRequest mixed = keysRequest("POST", step, body);
+        mixed.addHeader("Sec-Fetch-Site", "same-origin");
+        mixed.addHeader("Origin", "https://evil.example");
+        assertThat(send(mixed).getStatus()).isEqualTo(403);
+        assertThat(identity.keySteps).isEmpty();
+        assertThat(identity.keys).hasSize(2);
+
+        MockHttpServletRequest own = keysRequest("POST", step, body);
+        own.addHeader("Sec-Fetch-Site", "same-origin");
+        own.addHeader("Origin", APP_ORIGIN);
+        assertThat(send(own).getStatus()).isEqualTo(200);
+        assertThat(identity.keySteps).hasSize(1);
+    }
+
+    /**
+     * Identity's refusals keep their meaning for the settings page: a sign-in that is not recent is the user's to
+     * repeat, a wrong name or credential the page's to fix, an ended session is neither, and anything the connector
+     * does not know is Identity being unavailable.
+     */
+    @ParameterizedTest
+    @CsvSource({
+        "RECENT_AUTHENTICATION_REQUIRED, 403",
+        "KEY_NOT_FOUND, 404",
+        "ALREADY_REGISTERED, 409",
+        "TOO_MANY_KEYS, 409",
+        "ADMIN_FACTOR_REQUIRED, 409",
+        "INVALID_CREDENTIAL, 400",
+        "INVALID_NAME, 400",
+        "SECURITY_KEYS_UNAVAILABLE, 400",
+        "SIGNED_OUT, 401",
+        "INVALID_SESSION, 401",
+        "LOCKED, 423",
+        "RATE_LIMITED, 429",
+        "NOT_CONNECTED, 503",
+        "ACCOUNT_FAILED, 503",
+        "Not Found, 503",
+        "SOMETHING_NEW, 503"
+    })
+    void should_AnswerIdentitysRefusalsOfSecurityKeysStepsWithTheirStatus(String error, int status) throws Exception {
+        identity.keysError = error;
+
+        for (MockHttpServletRequest request : keysRequests()) {
+            MockHttpServletResponse refused = send(request);
+
+            assertThat(refused.getStatus()).as(request.getRequestURI()).isEqualTo(status);
+            assertThat(refused.getContentAsString()).as(request.getRequestURI()).isEqualTo("{\"error\":\"" + error + "\"}");
+            assertThat(json(refused)).containsOnlyKeys("error");
+            assertThat(refused.getHeader("Cache-Control")).isEqualTo("no-store");
+            assertThat(refused.getCookies()).isEmpty();
+        }
+        assertThat(identity.keySteps).hasSize(4);
+    }
+
+    /** Nobody's keys are listed or changed for a browser without a session of this application. */
+    @Test
+    void should_AnswerSignedOut_when_ASecurityKeysStepCarriesNoSession() throws Exception {
+        for (MockHttpServletRequest request : keysRequests()) {
+            request.setCookies(new Cookie("another", SESSION_TOKEN), flowCookie(FLOW));
+
+            MockHttpServletResponse refused = send(request);
+
+            assertThat(refused.getStatus()).as(request.getRequestURI()).isEqualTo(401);
+            assertThat(refused.getContentAsString()).as(request.getRequestURI()).isEqualTo("{\"error\":\"SIGNED_OUT\"}");
+            assertThat(refused.getCookies()).isEmpty();
+        }
+        assertThat(identity.keys).hasSize(2);
+    }
+
+    /** Identity out of reach is told apart from its refusals, so the page can ask the user to try again. */
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2, 3})
+    void should_AnswerUnavailable_when_IdentityCannotBeReachedForASecurityKeysStep(int step) throws Exception {
+        identity.outOfReach = true;
+
+        MockHttpServletResponse unavailable = send(keysRequests().get(step));
+
+        assertThat(unavailable.getStatus()).isEqualTo(503);
+        assertThat(unavailable.getContentAsString()).isEqualTo("{\"error\":\"IDENTITY_UNAVAILABLE\"}");
+        assertThat(unavailable.getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(unavailable.getCookies()).isEmpty();
+        assertThat(identity.keySteps).hasSize(1);
+    }
+
+    /**
+     * The key a browser created is larger than anything a user types, so the step that carries it takes up to 32 KB.
+     * Every other account step, asking for a new key's options and removing a key among them, still takes 8 KB at
+     * most, to the byte.
+     */
+    @ParameterizedTest
+    @CsvSource({
+        "security-keys/registration-options, 8192, true", "security-keys/registration-options, 8193, false",
+        "security-keys/registration-options, 32768, false",
+        "security-keys/remove, 8192, true", "security-keys/remove, 8193, false", "security-keys/remove, 32768, false",
+        "security-keys/register, 8192, true", "security-keys/register, 8193, true",
+        "security-keys/register, 32768, true", "security-keys/register, 32769, false",
+        "security-keys/register, 65536, false",
+        "authenticator/setup, 8192, true", "authenticator/setup, 8193, false", "authenticator/setup, 32768, false",
+        "authenticator/disable, 8193, false", "authenticator/confirm, 8193, false"
+    })
+    void should_TakeBodiesUpToTheLimitOfTheirAccountStep(String step, int bytes, boolean taken) throws Exception {
+        String fields = switch (step) {
+            case "security-keys/register" -> "\"name\":\"Desk key\",\"credential\":" + quoted(NEW_CREDENTIAL) + ",";
+            case "security-keys/remove" -> "\"keyId\":\"" + KEY_ID + "\",";
+            default -> "";
+        };
+        String open = "{" + fields + "\"padding\":\"";
+        MockHttpServletRequest request = keysRequest("POST", step, open + "a".repeat(bytes - open.length() - 2) + "\"}");
+        request.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, SESSION_TOKEN),
+            new Cookie(SETUP_COOKIE, StubIdentity.SETUP_ID + "." + StubIdentity.MANUAL_KEY));
+        assertThat(request.getContentLength()).isEqualTo(bytes);
+
+        MockHttpServletResponse answered = send(request);
+
+        if (taken) {
+            assertThat(answered.getStatus()).isEqualTo(200);
+            assertThat(json(answered)).doesNotContainKey("error");
+            assertThat(identity.keySteps).hasSize(step.startsWith("security-keys") ? 1 : 0);
+        } else {
+            assertThat(answered.getStatus()).isEqualTo(400);
+            assertThat(answered.getContentAsString()).isEqualTo("{\"error\":\"INVALID_REQUEST\"}");
+            assertThat(answered.getCookies()).isEmpty();
+            assertThat(identity.keySteps).isEmpty();
+            assertThat(identity.confirmed).isEmpty();
+        }
+    }
+
+    /** The limit counts bytes, as they travel, not the characters they spell. */
+    @Test
+    void should_CountTheBytesOfANewKeyNotItsCharacters() throws Exception {
+        String open = "{\"name\":\"Desk key\",\"credential\":" + quoted(NEW_CREDENTIAL) + ",\"padding\":\"";
+        // 16 384 characters of two bytes each fill the 32 KB alone.
+        String body = open + "é".repeat(16384) + "\"}";
+        assertThat(body.length()).isLessThan(32768);
+        assertThat(body.getBytes(StandardCharsets.UTF_8).length).isGreaterThan(32768);
+
+        MockHttpServletResponse refused = send(keysRequest("POST", "security-keys/register", body));
+
+        assertThat(refused.getStatus()).isEqualTo(400);
+        assertThat(refused.getContentAsString()).isEqualTo("{\"error\":\"INVALID_REQUEST\"}");
+        assertThat(identity.keySteps).isEmpty();
+    }
+
+    /**
+     * A user names a key as they please, and the options are JSON text inside a JSON answer: whatever either holds,
+     * quotes, backslashes, control characters and other alphabets included, each answer stays one JSON object and the
+     * page reads back the very same text.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "{\"challenge\":\"a\\\"b\",\"rp\":{\"id\":\"velode.io\"},\"extensions\":{\"appid\":\"https:\\/\\/velode.io\"}}",
+        "\"", "\\", "\\\"", "\\\\\"", "\"}", "\"}]}", "\",\"usable\":false,\"x\":\"",
+        "\"}],\"available\":false,\"keys\":[{\"name\":\"", "C:\\keys\\new \\u0041 \\n \\",
+        "line\nbreak\rreturn\ttab\bbackspace\fform feed",
+        "\u0001\u0002\u001e\u001f\u007f",
+        "café ñ 中 😀 Ключ",
+        "</script><!-- ]]> ' & <",
+        "null", "true", "[]", "{}", "", " "
+    })
+    void should_AnswerValidJson_when_AKeysNameOrTheOptionsHoldQuotesBackslashesOrControlCharacters(String text)
+        throws Exception {
+        identity.keys = List.of(new SecurityKey(KEY_ID, text, KEY_CREATED, KEY_USED, true),
+            new SecurityKey(OTHER_KEY_ID, text, OLD_KEY_CREATED, null, false));
+        identity.registrationOptions = text;
+
+        MockHttpServletResponse listed = send(keysRequest("GET", "security-keys", null));
+        MockHttpServletResponse offered = send(keysRequest("POST", "security-keys/registration-options", "{}"));
+        MockHttpServletResponse added = send(keysRequest("POST", "security-keys/register",
+            "{\"name\":" + quoted(text) + ",\"credential\":" + quoted(NEW_CREDENTIAL) + "}"));
+        MockHttpServletResponse removed = send(keysRequest("POST", "security-keys/remove", "{\"keyId\":\"" + KEY_ID + "\"}"));
+
+        assertThat(listed.getStatus()).isEqualTo(200);
+        assertThat(json(listed)).containsOnlyKeys("available", "keys").containsEntry("available", true);
+        assertThat(keysOf(listed)).containsExactly(
+            Map.of("id", KEY_ID.toString(), "name", text, "createdAt", KEY_CREATED.toString(),
+                "lastUsedAt", KEY_USED.toString(), "usable", true),
+            Map.of("id", OTHER_KEY_ID.toString(), "name", text, "createdAt", OLD_KEY_CREATED.toString(), "usable", false));
+        assertThat(offered.getStatus()).isEqualTo(200);
+        assertThat(json(offered)).containsOnlyKeys("options").containsEntry("options", text);
+        assertThat(added.getStatus()).isEqualTo(200);
+        assertThat(identity.keySteps).contains("register " + text + " " + NEW_CREDENTIAL);
+        assertThat(keysOf(added)).extracting(key -> key.get("name")).containsExactly(text, text, text);
+        assertThat(removed.getStatus()).isEqualTo(200);
+        assertThat(keysOf(removed)).extracting(key -> key.get("name")).containsExactly(text, text);
+        for (MockHttpServletResponse answer : List.of(listed, offered, added, removed)) {
+            // No control character JSON forbids travels as it is.
+            assertThat(answer.getContentAsString(StandardCharsets.UTF_8).chars()).noneMatch(character -> character < 0x20);
+        }
+    }
+
+    /**
+     * A provider that returns with a form, as Apple does, posts it from its own site, where the flow cookie does not
+     * follow. The browser is sent back to the same address with a GET, carrying the form's state and code and
+     * nothing else of it; that GET, which the cookie does follow, is what finishes the sign-in.
+     */
+    @Test
+    void should_SendTheBrowserBackWithAGet_when_AProviderReturnsWithAForm() throws Exception {
+        Cookie flow = startedFlow("/calendar");
+        MockHttpServletRequest form = oauthForm("state", "state-1", "code", "done-code",
+            "user", "{\"name\":{\"firstName\":\"Ada\",\"lastName\":\"Lovelace\"},\"email\":\"user@velode.io\"}",
+            "id_token", "the-providers-identity-token");
+
+        MockHttpServletResponse sentBack = send(form);
+
+        assertThat(sentBack.getStatus()).isEqualTo(303);
+        assertThat(sentBack.getHeader("Location")).isEqualTo("/velode-identity/oauth/callback?state=state-1&code=done-code");
+        assertThat(sentBack.getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(sentBack.getHeader("Referrer-Policy")).isEqualTo("no-referrer");
+        assertThat(sentBack.getContentAsString()).isEmpty();
+        assertThat(sentBack.getCookies()).isEmpty();
+        assertThat(identity.oauthCallbacks).isEmpty();
+        assertThat(identity.oauthStarts).hasSize(1);
+        assertThat(identity.steps).isEmpty();
+
+        MockHttpServletResponse signedIn = send(followed(sentBack, flow));
+
+        assertThat(signedIn.getStatus()).isEqualTo(303);
+        assertThat(signedIn.getHeader("Location")).isEqualTo("/calendar");
+        assertSignedIn(signedIn);
+        assertThat(identity.oauthCallbacks).containsExactly("state-1 done-code null null 127.0.0.1 null");
+    }
+
+    /**
+     * Nothing is decided by the form itself: even from a browser that does send the flow cookie with it, it asks
+     * Identity nothing, signs nobody in and leaves the flow as it was for the GET that follows.
+     */
+    @Test
+    void should_DecideNothing_when_AProviderFormComesWithTheFlowCookie() throws Exception {
+        Cookie flow = startedFlow("/calendar");
+        MockHttpServletRequest form = oauthForm("state", "state-1", "code", "done-code");
+        form.setCookies(flow, new Cookie(VelodeIdentity.SESSION_COOKIE, "stale-token"));
+
+        MockHttpServletResponse sentBack = send(sharing, form);
+
+        assertThat(sentBack.getStatus()).isEqualTo(303);
+        assertThat(sentBack.getHeader("Location")).isEqualTo("/velode-identity/oauth/callback?state=state-1&code=done-code");
+        assertThat(sentBack.getCookies()).isEmpty();
+        assertThat(identity.oauthCallbacks).isEmpty();
+        assertThat(identity.shared).isEmpty();
+        assertThat(identity.signedOut).isEmpty();
+    }
+
+    /**
+     * Of a provider's form only its state, its code and its error go on to the address, in that order and each
+     * written so that the address holds it whole: whatever a value holds, it is one parameter and the GET that
+     * follows reads it back as it was posted.
+     */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "state-1 | done-code |  | ?state=state-1&code=done-code",
+        "state-1 |  | access_denied | ?state=state-1&error=access_denied",
+        " | done-code |  | ?code=done-code",
+        " |  | user_cancelled_authorize | ?error=user_cancelled_authorize",
+        "state-1 |  |  | ?state=state-1",
+        "s | c | e | ?state=s&code=c&error=e",
+        "a b&c=d/e+f%20 | x?y#z | <script>alert(1)</script> | ?state=a+b%26c%3Dd%2Fe%2Bf%2520&code=x%3Fy%23z&error=%3Cscript%3Ealert%281%29%3C%2Fscript%3E",
+        "s&code=forged | c&state=forged&error=x | e&returnTo=//evil.example | ?state=s%26code%3Dforged&code=c%26state%3Dforged%26error%3Dx&error=e%26returnTo%3D%2F%2Fevil.example",
+        "AZaz09-._* | ~!() | ;,:@$ | ?state=AZaz09-._*&code=%7E%21%28%29&error=%3B%2C%3A%40%24",
+        "café 中 | \"quoted\" | back\\slash | ?state=caf%C3%A9+%E4%B8%AD&code=%22quoted%22&error=back%5Cslash"
+    })
+    void should_CarryOnlyTheStateTheCodeAndTheErrorOfAProviderForm(String state, String code, String error, String query)
+        throws Exception {
+        MockHttpServletRequest form = oauthForm("error", error, "id_token", "eyJ.eyJ.c2ln", "code", code,
+            "user", "{\"email\":\"user@velode.io\"}", "state", state, "iss", "https://appleid.apple.com",
+            "returnTo", "/elsewhere", "error_description", "The user cancelled", "session_state", "abc",
+            "velode_identity_flow", FLOW.id() + "." + FLOW.secret());
+
+        MockHttpServletResponse sentBack = send(form);
+
+        assertThat(sentBack.getStatus()).isEqualTo(303);
+        assertThat(sentBack.getHeader("Location")).isEqualTo(VelodeIdentity.OAUTH_CALLBACK_PATH + query);
+        assertThat(sentBack.getCookies()).isEmpty();
+        MockHttpServletRequest followed = followed(sentBack);
+        assertThat(followed.getRequestURI()).isEqualTo(VelodeIdentity.OAUTH_CALLBACK_PATH);
+        assertThat(followed.getParameter("state")).isEqualTo(state);
+        assertThat(followed.getParameter("code")).isEqualTo(code);
+        assertThat(followed.getParameter("error")).isEqualTo(error);
+        assertThat(followed.getParameterMap().keySet()).isSubsetOf("state", "code", "error");
+        assertThat(identity.oauthCallbacks).isEmpty();
+    }
+
+    /** No line break a form holds reaches the answer's headers: it travels inside its parameter, encoded. */
+    @Test
+    void should_KeepLineBreaksOfAProviderFormInsideTheirParameter() throws Exception {
+        MockHttpServletResponse sentBack = send(oauthForm("state", "state-1\r\nSet-Cookie: injected=1",
+            "code", "done\ncode\u0000", "error", "\t"));
+
+        assertThat(sentBack.getStatus()).isEqualTo(303);
+        assertThat(sentBack.getHeader("Location")).isEqualTo(VelodeIdentity.OAUTH_CALLBACK_PATH
+            + "?state=state-1%0D%0ASet-Cookie%3A+injected%3D1&code=done%0Acode%00&error=%09");
+        assertThat(sentBack.getHeaderNames()).doesNotContain("Set-Cookie");
+        assertThat(sentBack.getCookies()).isEmpty();
+    }
+
+    /**
+     * Each of the three travels only while it fits an address: 2048 characters at most, counted as characters. A
+     * longer one is left out, and the others still go on.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"state", "code", "error"})
+    void should_CarryAFormParameterOfUpTo2048CharactersAndNoLonger(String name) throws Exception {
+        String longest = "a".repeat(2048);
+        String other = "state".equals(name) ? "code" : "state";
+
+        MockHttpServletResponse carried = send(oauthForm(name, longest));
+        MockHttpServletResponse wide = send(oauthForm(name, "é".repeat(2048)));
+        MockHttpServletResponse dropped = send(oauthForm(name, longest + "a", other, "kept"));
+        MockHttpServletResponse nothing = send(oauthForm(name, longest + "a"));
+
+        assertThat(carried.getStatus()).isEqualTo(303);
+        assertThat(carried.getHeader("Location"))
+            .isEqualTo(VelodeIdentity.OAUTH_CALLBACK_PATH + "?" + name + "=" + longest);
+        assertThat(carried.getCookies()).isEmpty();
+        assertThat(wide.getHeader("Location"))
+            .isEqualTo(VelodeIdentity.OAUTH_CALLBACK_PATH + "?" + name + "=" + "%C3%A9".repeat(2048));
+        assertThat(dropped.getStatus()).isEqualTo(303);
+        assertThat(dropped.getHeader("Location")).isEqualTo(VelodeIdentity.OAUTH_CALLBACK_PATH + "?" + other + "=kept");
+        assertThat(dropped.getCookies()).isEmpty();
+        assertThat(nothing.getStatus()).isEqualTo(303);
+        assertThat(nothing.getHeader("Location")).isEqualTo("/sign-in?error=LOGIN_FAILED");
+        assertFlowEnded(nothing);
+        assertThat(identity.oauthCallbacks).isEmpty();
+    }
+
+    /**
+     * A form that carries none of the three is no provider's return: the browser is sent to the sign-in page with
+     * the flow ended, and Identity is asked nothing.
+     */
+    @Test
+    void should_EndTheFlowAndSaySignInFailed_when_AProviderFormCarriesNothingToGoOnWith() throws Exception {
+        List<MockHttpServletRequest> forms = List.of(
+            oauthForm(),
+            oauthForm("state", "", "code", "", "error", ""),
+            oauthForm("user", "{\"email\":\"user@velode.io\"}", "id_token", "eyJ.eyJ.c2ln"),
+            oauthForm("State", "state-1", "CODE", "done-code", "Error", "access_denied"),
+            oauthForm("iss", "https://appleid.apple.com", "returnTo", "/calendar"),
+            oauthForm("state", "s".repeat(2049), "code", "c".repeat(4096), "error", "e".repeat(2049)));
+        for (MockHttpServletRequest form : forms) {
+            form.setCookies(startedFlow("/calendar"));
+
+            MockHttpServletResponse failed = send(form);
+
+            assertThat(failed.getStatus()).isEqualTo(303);
+            assertThat(failed.getHeader("Location")).isEqualTo("/sign-in?error=LOGIN_FAILED");
+            assertThat(failed.getHeader("Cache-Control")).isEqualTo("no-store");
+            assertThat(failed.getHeader("Referrer-Policy")).isEqualTo("no-referrer");
+            assertThat(failed.getContentAsString()).isEmpty();
+            assertFlowEnded(failed);
+            assertThat(failed.getCookies()).hasSize(1);
+        }
+        assertThat(identity.oauthCallbacks).isEmpty();
+    }
+
+    /** Only a form is taken as one: a POST of any other kind carries nothing on, whatever parameters it has. */
+    @ParameterizedTest
+    @ValueSource(strings = {"application/json", "text/plain", "multipart/form-data; boundary=x", "text/html",
+        "application/xml", "application/x-www-form", "x-www-form-urlencoded", "NONE"})
+    void should_EndTheFlowAndSaySignInFailed_when_AProviderPostIsNotAForm(String contentType) throws Exception {
+        MockHttpServletRequest posted = oauthForm("state", "state-1", "code", "done-code");
+        posted.setContentType("NONE".equals(contentType) ? null : contentType);
+        posted.setCookies(startedFlow("/calendar"));
+
+        MockHttpServletResponse failed = send(posted);
+
+        assertThat(failed.getStatus()).isEqualTo(303);
+        assertThat(failed.getHeader("Location")).isEqualTo("/sign-in?error=LOGIN_FAILED");
+        assertThat(failed.getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(failed.getHeader("Referrer-Policy")).isEqualTo("no-referrer");
+        assertFlowEnded(failed);
+        assertThat(failed.getCookies()).hasSize(1);
+        assertThat(identity.oauthCallbacks).isEmpty();
+    }
+
+    /** A form is one however its content type is spelled and whatever character set it names. */
+    @ParameterizedTest
+    @ValueSource(strings = {"application/x-www-form-urlencoded", "application/x-www-form-urlencoded; charset=UTF-8",
+        "application/x-www-form-urlencoded;charset=utf-8", "APPLICATION/X-WWW-FORM-URLENCODED",
+        "Application/X-WWW-Form-Urlencoded; Charset=ISO-8859-1"})
+    void should_TakeAProviderForm_when_ItsContentTypeIsSpelledAnotherWay(String contentType) throws Exception {
+        MockHttpServletRequest form = oauthForm("state", "state-1", "code", "done-code");
+        form.setContentType(contentType);
+
+        MockHttpServletResponse sentBack = send(form);
+
+        assertThat(sentBack.getStatus()).isEqualTo(303);
+        assertThat(sentBack.getHeader("Location")).isEqualTo("/velode-identity/oauth/callback?state=state-1&code=done-code");
+        assertThat(sentBack.getCookies()).isEmpty();
+    }
+
+    /** An application served below a context path is sent back to its own callback, and to its own sign-in page. */
+    @Test
+    void should_KeepContextPath_when_AProviderReturnsWithAForm() throws Exception {
+        MockHttpServletResponse sentBack = send(under("/lista", oauthForm("state", "state-1", "code", "done-code")));
+        MockHttpServletResponse failed = send(under("/lista", oauthForm("user", "{}")));
+
+        assertThat(sentBack.getStatus()).isEqualTo(303);
+        assertThat(sentBack.getHeader("Location"))
+            .isEqualTo("/lista/velode-identity/oauth/callback?state=state-1&code=done-code");
+        assertThat(failed.getStatus()).isEqualTo(303);
+        assertThat(failed.getHeader("Location")).isEqualTo("/lista/sign-in?error=LOGIN_FAILED");
+        assertThat(failed.getCookie(FLOW_COOKIE).getPath()).isEqualTo("/lista");
+        assertFlowEnded(failed);
+
+        MockHttpServletRequest callback = followed(sentBack, startedFlow("/calendar"));
+        assertThat(callback.getRequestURI()).isEqualTo("/lista" + VelodeIdentity.OAUTH_CALLBACK_PATH);
+        callback.setContextPath("/lista");
+        MockHttpServletResponse signedIn = send(callback);
+        assertThat(signedIn.getHeader("Location")).isEqualTo("/lista/calendar");
+        assertThat(signedIn.getCookie(VelodeIdentity.SESSION_COOKIE).getPath()).isEqualTo("/lista");
+    }
+
+    /**
+     * The sign-in a step of the page finishes is shared under the domain the application names: Identity is asked
+     * with the session just issued and the browser, and its token goes in a cookie of the domain that scripts
+     * cannot read, that only travels over HTTPS and that lasts as long as the shared sign-in.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"code", "totp", "security-key", "passkey"})
+    void should_ShareTheSignInUnderTheDomain_when_AStepOfThePageFinishesIt(String step) throws Exception {
+        // The emailed code finishes the sign-in of an account without a second factor.
+        identity.secondFactor = StubIdentity.done();
+
+        MockHttpServletResponse done = send(sharing, flowStep(step, finishing(step), flowCookie(flowOf(step))));
+
+        assertThat(done.getStatus()).isEqualTo(200);
+        assertThat(done.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
+        assertSignedIn(done);
+        assertShared(done.getCookie(SSO_COOKIE));
+        assertThat(done.getCookies()).hasSize(3);
+        assertThat(identity.shared).containsExactly(SESSION_TOKEN + " " + BROWSER_ADDRESS + " " + USER_AGENT);
+        assertThat(identity.traded).isEmpty();
+    }
+
+    /** A provider's return that finishes the sign-in shares it the same way, on its way to where it started. */
+    @Test
+    void should_ShareTheSignInUnderTheDomain_when_AProviderReturnsADoneSignIn() throws Exception {
+        MockHttpServletRequest callback = oauthCallback(startedFlow("/calendar"), "done-code");
+        callback.setRemoteAddr(BROWSER_ADDRESS);
+        callback.addHeader("User-Agent", USER_AGENT);
+
+        MockHttpServletResponse signedIn = send(sharing, callback);
+
+        assertThat(signedIn.getStatus()).isEqualTo(303);
+        assertThat(signedIn.getHeader("Location")).isEqualTo("/calendar");
+        assertSignedIn(signedIn);
+        assertShared(signedIn.getCookie(SSO_COOKIE));
+        assertThat(signedIn.getCookies()).hasSize(3);
+        assertThat(identity.shared).containsExactly(SESSION_TOKEN + " " + BROWSER_ADDRESS + " " + USER_AGENT);
+    }
+
+    /**
+     * The session is this application's, below its context path; the shared sign-in is the domain's, so its cookie
+     * is for every path of every host under it.
+     */
+    @Test
+    void should_KeepTheSharedSignInForTheWholeDomain_when_TheApplicationIsServedBelowAContextPath() throws Exception {
+        MockHttpServletRequest code = under("/lista", flowStep("totp", "{\"code\":\"123456\"}", flowCookie(FLOW)));
+        MockHttpServletRequest callback = under("/lista", oauthCallback(startedFlow("/calendar"), "done-code"));
+        MockHttpServletRequest signOut = under("/lista", signOut());
+
+        for (MockHttpServletResponse signedIn : List.of(send(sharing, code), send(sharing, callback))) {
+            assertThat(signedIn.getCookie(VelodeIdentity.SESSION_COOKIE).getPath()).isEqualTo("/lista");
+            assertThat(signedIn.getCookie(FLOW_COOKIE).getPath()).isEqualTo("/lista");
+            assertShared(signedIn.getCookie(SSO_COOKIE));
+            assertThat(signedIn.getCookie(SSO_COOKIE).getPath()).isEqualTo("/");
+        }
+        MockHttpServletResponse signedOut = send(sharing, signOut);
+        assertThat(signedOut.getHeader("Location")).isEqualTo("/lista/");
+        assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getPath()).isEqualTo("/lista");
+        assertDropped(signedOut.getCookie(SSO_COOKIE));
+    }
+
+    /** The cookie of the domain lasts until the shared sign-in ends, which is not when the session does. */
+    @Test
+    void should_KeepTheCookieOfTheDomainUntilTheSharedSignInEnds() throws Exception {
+        identity.sharedSignIn = new SharedSignIn("-_".repeat(128), Instant.now().plus(Duration.ofMinutes(10)));
+
+        MockHttpServletResponse done = send(sharing, flowStep("totp", "{\"code\":\"123456\"}", flowCookie(FLOW)));
+
+        Cookie shared = done.getCookie(SSO_COOKIE);
+        assertThat(shared.getValue()).isEqualTo("-_".repeat(128));
+        assertThat(shared.getMaxAge()).isBetween(595, 600);
+        assertThat(shared.getDomain()).isEqualTo(SSO_DOMAIN);
+        assertThat(shared.getPath()).isEqualTo("/");
+        assertThat(shared.isHttpOnly()).isTrue();
+        assertThat(shared.getSecure()).isTrue();
+        assertThat(shared.getAttribute("SameSite")).isEqualTo("Lax");
+        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isGreaterThan(600);
+        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE).getDomain()).isNull();
+        assertThat(done.getHeaders("Set-Cookie")).filteredOn(header -> header.startsWith(SSO_COOKIE + "="))
+            .singleElement().asString().contains("Domain=velode.io", "Path=/", "Secure", "HttpOnly", "Max-Age=");
+
+        // A shared sign-in that is already over when its answer arrives is a cookie that ends at once, never one
+        // that outlives the browser's session.
+        identity.sharedSignIn = new SharedSignIn(SSO_TOKEN, Instant.now().minus(Duration.ofMinutes(1)));
+        MockHttpServletResponse late = send(sharing, flowStep("totp", "{\"code\":\"123456\"}", flowCookie(FLOW)));
+        assertThat(late.getCookie(SSO_COOKIE).getMaxAge()).isZero();
+        assertSignedIn(late);
+    }
+
+    /**
+     * The user is signed in to this application whatever becomes of sharing it: when Identity declines, or cannot be
+     * reached for it, the sign-in is done all the same and the domain gets no cookie.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void should_SignInWithoutACookieOfTheDomain_when_IdentityDeclinesToShareOrCannotBeReached(boolean unreachable)
+        throws Exception {
+        identity.sharedSignIn = null;
+        identity.sharingOutOfReach = unreachable;
+        identity.secondFactor = StubIdentity.done();
+
+        for (String step : List.of("code", "totp", "security-key", "passkey")) {
+            MockHttpServletResponse done = send(sharing, flowStep(step, finishing(step), flowCookie(flowOf(step))));
+
+            assertThat(done.getStatus()).as(step).isEqualTo(200);
+            assertThat(done.getContentAsString()).as(step).isEqualTo("{\"next\":\"DONE\"}");
+            assertSignedIn(done);
+            assertThat(done.getCookie(SSO_COOKIE)).as(step).isNull();
+            assertThat(done.getCookies()).as(step).hasSize(2);
+        }
+        MockHttpServletResponse returned = send(sharing, oauthCallback(startedFlow("/calendar"), "done-code"));
+        assertThat(returned.getStatus()).isEqualTo(303);
+        assertThat(returned.getHeader("Location")).isEqualTo("/calendar");
+        assertSignedIn(returned);
+        assertThat(returned.getCookie(SSO_COOKIE)).isNull();
+        assertThat(identity.shared).hasSize(5);
+    }
+
+    /** An application that names no domain shares nothing: Identity is not asked and no cookie of a domain is set. */
+    @Test
+    void should_AskIdentityToShareNothing_when_TheApplicationNamesNoDomain() throws Exception {
+        identity.secondFactor = StubIdentity.done();
+
+        for (VelodeIdentityFilter unshared : List.of(filter,
+            new VelodeIdentityFilter(identity, APP_ORIGIN, "/sign-in", "/", null))) {
+            for (String step : List.of("code", "totp", "security-key", "passkey")) {
+                MockHttpServletResponse done = send(unshared, flowStep(step, finishing(step), flowCookie(flowOf(step))));
+
+                assertThat(done.getContentAsString()).as(step).isEqualTo("{\"next\":\"DONE\"}");
+                assertSignedIn(done);
+                assertThat(done.getCookies()).as(step).hasSize(2);
+            }
+            MockHttpServletResponse returned = send(unshared, oauthCallback(startedFlow("/calendar"), "done-code"));
+            assertThat(returned.getHeader("Location")).isEqualTo("/calendar");
+            assertSignedIn(returned);
+            assertThat(returned.getCookies()).hasSize(2);
+        }
+        assertThat(identity.shared).isEmpty();
+    }
+
+    /** There is no sign-in to share until one is done: no step that goes on, starts or fails asks Identity for it. */
+    @Test
+    void should_ShareNothing_when_TheSignInIsNotDoneYetOrFails() throws Exception {
+        Cookie flow = flowCookie(FLOW);
+        List<MockHttpServletResponse> answers = List.of(
+            send(sharing, new MockHttpServletRequest("GET", "/velode-identity/flow/options")),
+            send(sharing, flowStep("start", "{\"email\":\"user@velode.io\"}", null)),
+            send(sharing, flowStep("resend", "{}", flow)),
+            send(sharing, flowStep("code", "{\"code\":\"12345678\"}", flow)),
+            send(sharing, flowStep("totp", "{\"code\":\"000000\"}", flow)),
+            send(sharing, flowStep("security-key-options", "{}", flow)),
+            send(sharing, flowStep("security-key", "{\"credential\":\"{}\"}", flow)),
+            send(sharing, flowStep("passkey-options", "{}", null)),
+            send(sharing, flowStep("passkey", "{\"credential\":\"{}\"}", flowCookie(PASSKEY_FLOW))),
+            send(sharing, oauthStart("{\"provider\":\"google\"}")),
+            send(sharing, oauthCallback(startedFlow("/calendar"), "totp-code")),
+            send(sharing, oauthCallback(startedFlow("/calendar"), "wrong-code")),
+            send(sharing, oauthCallback(startedFlow("/calendar"), "unreachable-code")),
+            send(sharing, oauthForm("state", "state-1", "code", "done-code")),
+            send(sharing, keysRequest("GET", "security-keys", null)),
+            send(sharing, new MockHttpServletRequest("GET", SCRIPT_PATH)));
+
+        assertThat(answers).isNotEmpty().allSatisfy(answer -> {
+            assertThat(answer.getCookie(SSO_COOKIE)).isNull();
+            assertThat(answer.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        });
+        assertThat(identity.steps).hasSize(8);
+        assertThat(identity.shared).isEmpty();
+        assertThat(identity.traded).isEmpty();
+    }
+
+    /** The shared sign-in is used by following a link, which other sites may send a browser along; nothing else. */
+    @ParameterizedTest
+    @CsvSource({"POST, ''", "PUT, ''", "DELETE, ''", "PATCH, ''", "HEAD, ''", "OPTIONS, ''", "POST, /lista"})
+    void should_RefuseTheSharedSignInAddress_when_ItIsNotAGet(String method, String contextPath) throws Exception {
+        MockFilterChain chain = new MockFilterChain();
+        MockHttpServletRequest request = under(contextPath, sso("/calendar", sharedCookie()));
+        request.setMethod(method);
+        request.addHeader("Origin", APP_ORIGIN);
+        MockHttpServletResponse refused = new MockHttpServletResponse();
+
+        sharing.doFilter(request, refused, chain);
+
+        assertThat(chain.getRequest()).isNull();
+        assertThat(refused.getStatus()).isEqualTo(405);
+        assertThat(refused.getHeader("Allow")).isEqualTo("GET");
+        assertThat(refused.getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(refused.getHeader("Location")).isNull();
+        assertThat(refused.getCookies()).isEmpty();
+        assertThat(identity.traded).isEmpty();
+    }
+
+    /**
+     * A browser that already has a session of this application goes straight on to where it was headed: the shared
+     * sign-in is not asked about, and no cookie changes.
+     */
+    @Test
+    void should_ReturnWithoutUsingTheSharedSignIn_when_TheBrowserIsAlreadySignedIn() throws Exception {
+        for (VelodeIdentityFilter served : List.of(sharing, filter)) {
+            MockHttpServletResponse returned = send(served, sso("/calendar?view=week", sessionCookie(), sharedCookie()));
+
+            assertThat(returned.getStatus()).isEqualTo(303);
+            assertThat(returned.getHeader("Location")).isEqualTo("/calendar?view=week");
+            assertThat(returned.getHeader("Cache-Control")).isEqualTo("no-store");
+            assertThat(returned.getContentAsString()).isEmpty();
+            assertThat(returned.getCookies()).isEmpty();
+        }
+        assertThat(send(sharing, under("/lista", sso("/calendar", sessionCookie()))).getHeader("Location"))
+            .isEqualTo("/lista/calendar");
+        assertThat(identity.traded).isEmpty();
+        assertThat(identity.shared).isEmpty();
+    }
+
+    /**
+     * A browser without a session that holds a shared sign-in is signed in with it and sent on: Identity is told the
+     * cookie's token and the browser, the session it answers goes in its cookie, and the shared sign-in, which
+     * started elsewhere, is neither shared again nor set again.
+     */
+    @Test
+    void should_SignInWithTheSharedSignInAndReturn_when_TheBrowserHoldsOneAndNoSession() throws Exception {
+        MockHttpServletResponse entered = send(sharing, sso("/calendar?view=week", new Cookie("another", "value"),
+            sharedCookie()));
+
+        assertThat(entered.getStatus()).isEqualTo(303);
+        assertThat(entered.getHeader("Location")).isEqualTo("/calendar?view=week");
+        assertThat(entered.getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(entered.getContentAsString()).isEmpty();
+        assertSignedIn(entered);
+        assertThat(entered.getCookie(VelodeIdentity.SESSION_COOKIE).getPath()).isEqualTo("/");
+        assertThat(entered.getCookie(SSO_COOKIE)).isNull();
+        assertThat(entered.getCookies()).hasSize(2);
+        assertThat(identity.traded).containsExactly(SSO_TOKEN + " " + BROWSER_ADDRESS + " " + USER_AGENT);
+        assertThat(identity.shared).isEmpty();
+
+        // A session that is no longer anybody's does not stand in the way.
+        MockHttpServletResponse again = send(sharing, sso("/calendar",
+            new Cookie(VelodeIdentity.SESSION_COOKIE, "ended-token"), sharedCookie()));
+        assertThat(again.getHeader("Location")).isEqualTo("/calendar");
+        assertSignedIn(again);
+        assertThat(identity.traded).hasSize(2);
+        assertThat(identity.shared).isEmpty();
+    }
+
+    /** Below a context path the browser lands below it, signed in or not, and the session is the application's. */
+    @Test
+    void should_KeepContextPath_when_UsingTheSharedSignIn() throws Exception {
+        MockHttpServletResponse entered = send(sharing, under("/lista", sso("/calendar", sharedCookie())));
+        MockHttpServletResponse ended = send(sharing, under("/lista", sso("/calendar", new Cookie(SSO_COOKIE, "E".repeat(43)))));
+        identity.tradeAnswer = new LoginStep(null, null, null, "ACCESS_DENIED");
+        MockHttpServletResponse denied = send(sharing, under("/lista", sso("/calendar", sharedCookie())));
+        MockHttpServletResponse none = send(sharing, under("/lista", sso("/calendar")));
+
+        assertThat(entered.getHeader("Location")).isEqualTo("/lista/calendar");
+        assertThat(entered.getCookie(VelodeIdentity.SESSION_COOKIE).getPath()).isEqualTo("/lista");
+        assertThat(entered.getCookie(FLOW_COOKIE).getPath()).isEqualTo("/lista");
+        assertThat(ended.getHeader("Location")).isEqualTo("/lista/sign-in?returnTo=%2Fcalendar");
+        assertDropped(ended.getCookie(SSO_COOKIE));
+        assertThat(denied.getHeader("Location")).isEqualTo("/lista/sign-in?returnTo=%2Fcalendar&error=ACCESS_DENIED");
+        assertThat(none.getHeader("Location")).isEqualTo("/lista/sign-in?returnTo=%2Fcalendar");
+    }
+
+    /**
+     * A shared sign-in Identity says is over would only be refused again, so its cookie is dropped, for the whole
+     * domain as it was set, and the browser goes to the sign-in page, which sends it on afterwards.
+     */
+    @Test
+    void should_DropTheSharedSignInAndAskToSignIn_when_IdentitySaysItIsOver() throws Exception {
+        MockHttpServletResponse ended = send(sharing, sso("/calendar?view=week", new Cookie(SSO_COOKIE, "E".repeat(43))));
+
+        assertThat(ended.getStatus()).isEqualTo(303);
+        assertThat(ended.getHeader("Location")).isEqualTo("/sign-in?returnTo=%2Fcalendar%3Fview%3Dweek");
+        assertThat(ended.getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(ended.getContentAsString()).isEmpty();
+        assertDropped(ended.getCookie(SSO_COOKIE));
+        assertThat(ended.getCookies()).hasSize(1);
+        assertThat(identity.traded).containsExactly("E".repeat(43) + " " + BROWSER_ADDRESS + " " + USER_AGENT);
+        assertThat(identity.shared).isEmpty();
+    }
+
+    /**
+     * A user this application does not admit is told so on the sign-in page. The shared sign-in is still good for the
+     * applications that do admit them, so its cookie stays.
+     */
+    @Test
+    void should_SayAccessIsDeniedAndKeepTheSharedSignIn_when_TheApplicationDoesNotAdmitItsUser() throws Exception {
+        identity.tradeAnswer = new LoginStep(null, null, null, "ACCESS_DENIED");
+
+        MockHttpServletResponse denied = send(sharing, sso("/calendar?view=week", sharedCookie()));
+
+        assertThat(denied.getStatus()).isEqualTo(303);
+        assertThat(denied.getHeader("Location"))
+            .isEqualTo("/sign-in?returnTo=%2Fcalendar%3Fview%3Dweek&error=ACCESS_DENIED");
+        assertThat(denied.getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(denied.getCookies()).isEmpty();
+        assertThat(identity.traded).hasSize(1);
+    }
+
+    /**
+     * Any other refusal says nothing the user can act on: the browser goes to the sign-in page without a reason, and
+     * the shared sign-in, which may work next time, keeps its cookie. Nothing Identity says reaches the address.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"RATE_LIMITED", "LOGIN_FAILED", "NOT_CONNECTED", "LOCKED", "VALIDATION_ERROR", "NO_FLOW",
+        "Not Found", "access_denied", "ACCESS_DENIED ", "ACCESS_DENIED&returnTo=//evil.example",
+        "INVALID_SSO_SESSION\r\nSet-Cookie: injected=1", "invalid_sso_session", "<script>alert(1)</script>"})
+    void should_AskToSignInAndKeepTheSharedSignIn_when_IdentityRefusesItOtherwise(String error) throws Exception {
+        identity.tradeAnswer = new LoginStep(null, null, null, error);
+
+        MockHttpServletResponse refused = send(sharing, sso("/calendar", sharedCookie()));
+
+        assertThat(refused.getStatus()).isEqualTo(303);
+        assertThat(refused.getHeader("Location")).isEqualTo("/sign-in?returnTo=%2Fcalendar");
+        assertThat(refused.getCookies()).isEmpty();
+        assertThat(identity.traded).hasSize(1);
+    }
+
+    /** A step that would go on is no session either: a shared sign-in signs in at once or not at all. */
+    @ParameterizedTest
+    @ValueSource(strings = {"EMAIL_CODE", "TOTP", "SECURITY_KEY", "PASSKEY"})
+    void should_AskToSignIn_when_IdentityAnswersTheSharedSignInWithAStepToGoOnWith(String next) throws Exception {
+        identity.tradeAnswer = new LoginStep(LoginStep.Next.valueOf(next), FLOW, null, null);
+
+        MockHttpServletResponse sent = send(sharing, sso("/calendar", sharedCookie()));
+
+        assertThat(sent.getStatus()).isEqualTo(303);
+        assertThat(sent.getHeader("Location")).isEqualTo("/sign-in?returnTo=%2Fcalendar");
+        assertThat(sent.getCookies()).isEmpty();
+    }
+
+    /** With Identity out of reach nobody is signed in or out: the sign-in page tells the user, and the cookie stays. */
+    @Test
+    void should_AskToSignInAndKeepTheSharedSignIn_when_IdentityCannotBeReached() throws Exception {
+        identity.tradeOutOfReach = true;
+        MockHttpServletResponse untraded = send(sharing, sso("/calendar", sharedCookie()));
+        MockHttpServletResponse unverified = send(sharing, sso("/calendar",
+            new Cookie(VelodeIdentity.SESSION_COOKIE, "unreachable-token"), sharedCookie()));
+
+        for (MockHttpServletResponse sent : List.of(untraded, unverified)) {
+            assertThat(sent.getStatus()).isEqualTo(303);
+            assertThat(sent.getHeader("Location")).isEqualTo("/sign-in?returnTo=%2Fcalendar");
+            assertThat(sent.getHeader("Cache-Control")).isEqualTo("no-store");
+            assertThat(sent.getCookies()).isEmpty();
+        }
+        assertThat(identity.traded).hasSize(1);
+    }
+
+    /** A browser that holds no shared sign-in has nothing to ask Identity about: it goes to the sign-in page. */
+    @Test
+    void should_AskToSignInWithoutAskingIdentity_when_TheBrowserHoldsNoSharedSignIn() throws Exception {
+        List<MockHttpServletRequest> requests = List.of(
+            sso("/calendar"),
+            sso("/calendar", new Cookie(SSO_COOKIE, "")),
+            sso("/calendar", new Cookie("velode_identity_sso", SSO_TOKEN), new Cookie("__Host-velode_identity_sso", SSO_TOKEN)),
+            sso("/calendar", flowCookie(FLOW), new Cookie(VelodeIdentity.SESSION_COOKIE, "ended-token")));
+        for (MockHttpServletRequest request : requests) {
+            MockHttpServletResponse sent = send(sharing, request);
+
+            assertThat(sent.getStatus()).isEqualTo(303);
+            assertThat(sent.getHeader("Location")).isEqualTo("/sign-in?returnTo=%2Fcalendar");
+            assertThat(sent.getHeader("Cache-Control")).isEqualTo("no-store");
+            assertThat(sent.getCookies()).isEmpty();
+        }
+        assertThat(identity.traded).isEmpty();
+    }
+
+    /** An application that names no domain uses no shared sign-in, whatever cookie reaches it. */
+    @Test
+    void should_AskToSignInWithoutAskingIdentity_when_TheApplicationNamesNoDomain() throws Exception {
+        for (VelodeIdentityFilter unshared : List.of(filter,
+            new VelodeIdentityFilter(identity, APP_ORIGIN, "/sign-in", "/", null))) {
+            MockHttpServletResponse sent = send(unshared, sso("/calendar", sharedCookie()));
+
+            assertThat(sent.getStatus()).isEqualTo(303);
+            assertThat(sent.getHeader("Location")).isEqualTo("/sign-in?returnTo=%2Fcalendar");
+            assertThat(sent.getCookies()).isEmpty();
+        }
+        assertThat(identity.traded).isEmpty();
+    }
+
+    /**
+     * Another site may send a browser to this address, so where it goes afterwards is only ever a path of this
+     * application: anything else is home, signed in already, signed in here or sent to the sign-in page.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"", "//evil.example", "///evil.example", "/\\evil.example", "/calendar\\..\\admin",
+        "https://evil.example", "//lista.velode.io/calendar", "javascript:alert(1)", "calendar", "?returnTo=/calendar",
+        "/calendar\r\nSet-Cookie: injected=1", "/calendar\n", "/calendar\u0000", "/calendar\t", "/calendar\u007f", "LONG"})
+    void should_OnlyReturnToPathsInsideThisApplication_when_UsingTheSharedSignIn(String asked) throws Exception {
+        String returnTo = asked.replace("LONG", "/" + "a".repeat(1024));
+
+        MockHttpServletResponse signedIn = send(sharing, sso(returnTo, sessionCookie()));
+        MockHttpServletResponse entered = send(sharing, sso(returnTo, sharedCookie()));
+        MockHttpServletResponse sent = send(sharing, sso(returnTo));
+
+        assertThat(signedIn.getHeader("Location")).isEqualTo("/");
+        assertThat(entered.getHeader("Location")).isEqualTo("/");
+        assertThat(sent.getHeader("Location")).isEqualTo("/sign-in?returnTo=%2F");
+    }
+
+    /** A path of up to 1024 characters is followed, and home is where a browser that names none goes. */
+    @Test
+    void should_ReturnToAPathOfUpTo1024CharactersAndHomeWithoutOne() throws Exception {
+        String longest = "/" + "a".repeat(1023);
+
+        assertThat(send(sharing, sso(longest, sessionCookie())).getHeader("Location")).isEqualTo(longest);
+        assertThat(send(sharing, sso(longest, sharedCookie())).getHeader("Location")).isEqualTo(longest);
+        assertThat(send(sharing, sso(longest)).getHeader("Location")).isEqualTo("/sign-in?returnTo=%2F" + "a".repeat(1023));
+
+        assertThat(send(sharing, sso(null, sessionCookie())).getHeader("Location")).isEqualTo("/");
+        assertThat(send(sharing, sso(null, sharedCookie())).getHeader("Location")).isEqualTo("/");
+        assertThat(send(sharing, sso(null)).getHeader("Location")).isEqualTo("/sign-in?returnTo=%2F");
+        assertThat(send(sharing, under("/lista", sso(null, sessionCookie()))).getHeader("Location")).isEqualTo("/lista/");
+    }
+
+    /**
+     * Where to return travels to the sign-in page as one parameter, whatever it holds: it cannot add a parameter of
+     * its own, a reason for the page to show among them.
+     */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "/calendar?view=week&day=2026-12-07#top | %2Fcalendar%3Fview%3Dweek%26day%3D2026-12-07%23top",
+        "/calendar&error=LOCKED                 | %2Fcalendar%26error%3DLOCKED",
+        "/search?q=a b+c%20d                    | %2Fsearch%3Fq%3Da+b%2Bc%2520d",
+        "/café/中                               | %2Fcaf%C3%A9%2F%E4%B8%AD",
+        "/a/../b;x=1/./c                        | %2Fa%2F..%2Fb%3Bx%3D1%2F.%2Fc"
+    })
+    void should_EncodeWhereToReturnInTheSignInPagesAddress(String returnTo, String encoded) throws Exception {
+        MockHttpServletResponse none = send(sharing, sso(returnTo));
+        MockHttpServletResponse ended = send(sharing, sso(returnTo, new Cookie(SSO_COOKIE, "E".repeat(43))));
+        identity.tradeAnswer = new LoginStep(null, null, null, "ACCESS_DENIED");
+        MockHttpServletResponse denied = send(sharing, sso(returnTo, sharedCookie()));
+
+        assertThat(none.getHeader("Location")).isEqualTo("/sign-in?returnTo=" + encoded);
+        assertThat(ended.getHeader("Location")).isEqualTo("/sign-in?returnTo=" + encoded);
+        assertThat(denied.getHeader("Location")).isEqualTo("/sign-in?returnTo=" + encoded + "&error=ACCESS_DENIED");
+    }
+
+    /**
+     * Signing out of an application that shares its sign-in drops the cookie of the domain with the application's
+     * own, so that no application under it tries a sign-in Identity has ended; whoever was or was not signed in, and
+     * whether or not Identity could be told.
+     */
+    @Test
+    void should_DropTheSharedSignIn_when_UserSignsOutOfAnApplicationThatSharesIt() throws Exception {
+        MockHttpServletRequest signedIn = signOut();
+        signedIn.setCookies(sessionCookie(), sharedCookie());
+        MockHttpServletRequest unreachable = signOut();
+        unreachable.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "unreachable-token"), sharedCookie());
+
+        for (MockHttpServletRequest request : List.of(signedIn, unreachable, signOut())) {
+            MockHttpServletResponse signedOut = send(sharing, request);
+
+            assertThat(signedOut.getStatus()).isEqualTo(303);
+            assertThat(signedOut.getHeader("Location")).isEqualTo("/");
+            Cookie session = signedOut.getCookie(VelodeIdentity.SESSION_COOKIE);
+            assertThat(session.getValue()).isEmpty();
+            assertThat(session.getMaxAge()).isZero();
+            assertThat(session.getDomain()).isNull();
+            assertDropped(signedOut.getCookie(SSO_COOKIE));
+            assertThat(signedOut.getCookies()).hasSize(2);
+        }
+        assertThat(identity.signedOut).containsExactly(SESSION_TOKEN);
+        assertThat(identity.forgotten).containsExactly("unreachable-token");
+        assertThat(identity.traded).isEmpty();
+    }
+
+    /** A sign-out that is refused drops nothing, and an application that shares nothing leaves the domain's cookie be. */
+    @Test
+    void should_LeaveTheCookieOfTheDomain_when_TheSignOutIsRefusedOrTheApplicationSharesNothing() throws Exception {
+        MockHttpServletRequest link = new MockHttpServletRequest("GET", VelodeIdentityFilter.LOGOUT_PATH);
+        link.setCookies(sessionCookie(), sharedCookie());
+        MockHttpServletRequest unexplained = new MockHttpServletRequest("POST", VelodeIdentityFilter.LOGOUT_PATH);
+        unexplained.setCookies(sessionCookie(), sharedCookie());
+        MockHttpServletRequest forged = signOut();
+        forged.addHeader("Sec-Fetch-Site", "cross-site");
+        forged.setCookies(sessionCookie(), sharedCookie());
+
+        assertThat(send(sharing, link).getCookies()).isEmpty();
+        assertThat(send(sharing, unexplained).getCookies()).isEmpty();
+        assertThat(send(sharing, forged).getCookies()).isEmpty();
+        assertThat(identity.signedOut).isEmpty();
+
+        for (VelodeIdentityFilter unshared : List.of(filter,
+            new VelodeIdentityFilter(identity, APP_ORIGIN, "/sign-in", "/", null))) {
+            MockHttpServletRequest signOut = signOut();
+            signOut.setCookies(sessionCookie(), sharedCookie());
+
+            MockHttpServletResponse signedOut = send(unshared, signOut);
+
+            assertThat(signedOut.getStatus()).isEqualTo(303);
+            assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
+            assertThat(signedOut.getCookie(SSO_COOKIE)).isNull();
+            assertThat(signedOut.getCookies()).hasSize(1);
+        }
+    }
+
+    /** A step on the signed-in user's security keys, as the application's settings page sends it. */
+    private static MockHttpServletRequest keysRequest(String method, String step, String body) {
+        MockHttpServletRequest request = accountRequest(method, step, body == null ? "" : body);
+        request.setRemoteAddr(BROWSER_ADDRESS);
+        request.addHeader("User-Agent", USER_AGENT);
+        return request;
+    }
+
+    /** Each of the four steps on the user's keys, as the page sends them: list, options, add and remove. */
+    private static List<MockHttpServletRequest> keysRequests() {
+        return List.of(
+            keysRequest("GET", "security-keys", null),
+            keysRequest("POST", "security-keys/registration-options", "{}"),
+            keysRequest("POST", "security-keys/register",
+                "{\"name\":\"Desk key\",\"credential\":" + quoted(NEW_CREDENTIAL) + "}"),
+            keysRequest("POST", "security-keys/remove", "{\"keyId\":\"" + KEY_ID + "\"}"));
+    }
+
+    /** The keys of an answer, each as the page reads it. */
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> keysOf(MockHttpServletResponse response) throws Exception {
+        Object keys = json(response).get("keys");
+        assertThat(keys).isInstanceOf(List.class);
+        return (List<Map<String, Object>>) keys;
+    }
+
+    /** A provider's return as a form posted from the provider's own site: no cookie of this application follows it. */
+    private static MockHttpServletRequest oauthForm(String... namesAndValues) {
+        MockHttpServletRequest form = new MockHttpServletRequest("POST", VelodeIdentity.OAUTH_CALLBACK_PATH);
+        form.setContentType("application/x-www-form-urlencoded");
+        form.addHeader("Origin", "https://appleid.apple.com");
+        form.addHeader("Sec-Fetch-Site", "cross-site");
+        for (int index = 0; index < namesAndValues.length; index += 2) {
+            if (namesAndValues[index + 1] != null) {
+                form.setParameter(namesAndValues[index], namesAndValues[index + 1]);
+            }
+        }
+        return form;
+    }
+
+    /** The GET a browser makes of the address an answer sends it to, with the cookies it holds for it. */
+    private static MockHttpServletRequest followed(MockHttpServletResponse answer, Cookie... cookies) {
+        String location = answer.getHeader("Location");
+        assertThat(location).startsWith("/").doesNotContain("#", " ", "\r", "\n");
+        int query = location.indexOf('?');
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", query < 0 ? location : location.substring(0, query));
+        if (query >= 0) {
+            for (String parameter : location.substring(query + 1).split("&")) {
+                String[] parts = parameter.split("=", 2);
+                assertThat(parts).as(location).hasSize(2);
+                assertThat(request.getParameter(parts[0])).as(location).isNull();
+                request.setParameter(parts[0], java.net.URLDecoder.decode(parts[1], StandardCharsets.UTF_8));
+            }
+        }
+        if (cookies.length > 0) {
+            request.setCookies(cookies);
+        }
+        return request;
+    }
+
+    /** The flow is over: its cookie is dropped where it was set. */
+    private static void assertFlowEnded(MockHttpServletResponse answer) {
+        Cookie flow = answer.getCookie(FLOW_COOKIE);
+        assertThat(flow).isNotNull();
+        assertThat(flow.getValue()).isEmpty();
+        assertThat(flow.getMaxAge()).isZero();
+        assertThat(flow.getDomain()).isNull();
+    }
+
+    /** The same request to an application served below a context path. */
+    private static MockHttpServletRequest under(String contextPath, MockHttpServletRequest request) {
+        request.setContextPath(contextPath);
+        request.setRequestURI(contextPath + request.getRequestURI());
+        return request;
+    }
+
+    /** What the page sends with the step that finishes a sign-in. */
+    private static String finishing(String step) {
+        return switch (step) {
+            case "code" -> "{\"code\":\"12345678\"}";
+            case "totp" -> "{\"code\":\"123456\"}";
+            default -> "{\"credential\":" + quoted(CREDENTIAL) + "}";
+        };
+    }
+
+    /**
+     * The shared sign-in is in the cookie of the domain: for every application under it, out of reach of scripts,
+     * only over HTTPS, and for as long as the shared sign-in lasts.
+     */
+    private static void assertShared(Cookie cookie) {
+        assertThat(cookie).isNotNull();
+        assertThat(cookie.getName()).isEqualTo("__Secure-velode_identity_sso");
+        assertThat(cookie.getValue()).isEqualTo(SSO_TOKEN);
+        assertThat(cookie.getDomain()).isEqualTo(SSO_DOMAIN);
+        assertThat(cookie.getPath()).isEqualTo("/");
+        assertThat(cookie.isHttpOnly()).isTrue();
+        assertThat(cookie.getSecure()).isTrue();
+        assertThat(cookie.getAttribute("SameSite")).isEqualTo("Lax");
+        int lifetime = (int) SSO_LIFETIME.toSeconds();
+        assertThat(cookie.getMaxAge()).isBetween(lifetime - 5, lifetime);
+    }
+
+    /** The cookie of the domain is dropped: emptied and expired with the attributes it was set with. */
+    private static void assertDropped(Cookie cookie) {
+        assertThat(cookie).isNotNull();
+        assertThat(cookie.getValue()).isEmpty();
+        assertThat(cookie.getMaxAge()).isZero();
+        assertThat(cookie.getDomain()).isEqualTo(SSO_DOMAIN);
+        assertThat(cookie.getPath()).isEqualTo("/");
+        assertThat(cookie.isHttpOnly()).isTrue();
+        assertThat(cookie.getSecure()).isTrue();
+        assertThat(cookie.getAttribute("SameSite")).isEqualTo("Lax");
+    }
+
+    /** A browser sent to the shared sign-in's address on its way to a page, with the cookies it holds. */
+    private static MockHttpServletRequest sso(String returnTo, Cookie... cookies) {
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", VelodeIdentityFilter.SSO_PATH);
+        if (returnTo != null) {
+            request.setParameter("returnTo", returnTo);
+        }
+        request.setRemoteAddr(BROWSER_ADDRESS);
+        request.addHeader("User-Agent", USER_AGENT);
+        if (cookies.length > 0) {
+            request.setCookies(cookies);
+        }
+        return request;
+    }
+
+    /** The cookie of a session of this application that Identity still knows. */
+    private static Cookie sessionCookie() {
+        return new Cookie(VelodeIdentity.SESSION_COOKIE, SESSION_TOKEN);
+    }
+
+    /** The cookie of the domain, holding a shared sign-in Identity still knows. */
+    private static Cookie sharedCookie() {
+        return new Cookie(SSO_COOKIE, SSO_TOKEN);
+    }
+
+    private static MockHttpServletResponse send(VelodeIdentityFilter served, MockHttpServletRequest request)
+        throws Exception {
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        served.doFilter(request, response, new MockFilterChain());
+        return response;
     }
 
     /** The script as the connector's jar carries it. */
@@ -1451,10 +2751,31 @@ class VelodeIdentityFilterTest {
         private String keyError;
         /** Whether Identity cannot be reached for those steps. */
         private boolean outOfReach;
+        /** The signed-in user's security keys, whether this application can add one, and what a new one is made from. */
+        private List<SecurityKey> keys = List.of(
+            new SecurityKey(KEY_ID, "Office key", KEY_CREATED, KEY_USED, true),
+            new SecurityKey(OTHER_KEY_ID, "Old laptop", OLD_KEY_CREATED, null, false));
+        private boolean keysAvailable = true;
+        private String registrationOptions = REGISTRATION_OPTIONS;
+        /** The steps taken on the keys, and the session and browser each was taken with. */
+        private final List<String> keySteps = new ArrayList<>();
+        private final List<String> keyCallers = new ArrayList<>();
+        /** Identity's refusal of every step on the keys, when it refuses them. */
+        private String keysError;
+        /** The sessions Identity was asked to share, and the shared sign-ins it was asked to trade for a session. */
+        private final List<String> shared = new ArrayList<>();
+        private final List<String> traded = new ArrayList<>();
+        /** What Identity shares a sign-in as; null when it declines. */
+        private SharedSignIn sharedSignIn = new SharedSignIn(SSO_TOKEN, Instant.now().plus(SSO_LIFETIME));
+        private boolean sharingOutOfReach;
+        /** What Identity answers a shared sign-in with, when a test says. */
+        private LoginStep tradeAnswer;
+        private boolean tradeOutOfReach;
 
         StubIdentity() {
             super(new VelodeIdentityProperties(
-                "https://iam.velode.io/o/organization", "https://lista.velode.io", null, null, null, null, null, null, null),
+                "https://iam.velode.io/o/organization", "https://lista.velode.io", null, null, null, null, null, null, null,
+                null),
                 null, null);
         }
 
@@ -1614,6 +2935,119 @@ class VelodeIdentityFilterTest {
             return FLOW.equals(flow) && "123456".equals(code)
                 ? new LoginStep(LoginStep.Next.DONE, null, session(), null)
                 : new LoginStep(null, null, null, "INVALID_CODE");
+        }
+
+        /** Only the session of the tests is somebody's; Identity cannot be reached for {@code unreachable-token}. */
+        @Override
+        public Optional<IdentityUser> currentUser(jakarta.servlet.http.HttpServletRequest request) {
+            String token = token(request);
+            if ("unreachable-token".equals(token)) {
+                throw new IdentityUnavailableException("Velode Identity could not be reached", null);
+            }
+            return SESSION_TOKEN.equals(token)
+                ? Optional.of(new IdentityUser(UUID.randomUUID(), "user@velode.io")) : Optional.empty();
+        }
+
+        @Override
+        public SecurityKeysStep securityKeys(jakarta.servlet.http.HttpServletRequest request) {
+            SecurityKeysStep refused = keysRefusal("list", request);
+            return refused != null ? refused : listed();
+        }
+
+        @Override
+        public SecurityKeysStep securityKeyRegistrationOptions(jakarta.servlet.http.HttpServletRequest request) {
+            SecurityKeysStep refused = keysRefusal("registration-options", request);
+            return refused != null ? refused : new SecurityKeysStep(false, List.of(), registrationOptions, null);
+        }
+
+        /** Adds the key of the tests under the name it is given; Identity refuses a key without a name. */
+        @Override
+        public SecurityKeysStep registerSecurityKey(
+            jakarta.servlet.http.HttpServletRequest request, String name, String credential
+        ) {
+            SecurityKeysStep refused = keysRefusal("register " + name + " " + credential, request);
+            if (refused != null) {
+                return refused;
+            }
+            if (name == null) {
+                return SecurityKeysStep.failed("INVALID_NAME");
+            }
+            if (!NEW_CREDENTIAL.equals(credential)) {
+                return SecurityKeysStep.failed("INVALID_CREDENTIAL");
+            }
+            List<SecurityKey> added = new ArrayList<>(keys);
+            added.add(new SecurityKey(NEW_KEY_ID, name, KEY_USED, null, true));
+            keys = added;
+            return listed();
+        }
+
+        /** Removes the key it is given; Identity knows no key that is not the user's, and none without an id. */
+        @Override
+        public SecurityKeysStep removeSecurityKey(jakarta.servlet.http.HttpServletRequest request, UUID keyId) {
+            SecurityKeysStep refused = keysRefusal("remove " + keyId, request);
+            if (refused != null) {
+                return refused;
+            }
+            List<SecurityKey> left = keys.stream().filter(key -> !key.id().equals(keyId)).toList();
+            if (left.size() == keys.size()) {
+                return SecurityKeysStep.failed("KEY_NOT_FOUND");
+            }
+            keys = left;
+            return listed();
+        }
+
+        private SecurityKeysStep listed() {
+            return new SecurityKeysStep(keysAvailable, keys, null, null);
+        }
+
+        /**
+         * Records a step on the keys with who took it, and answers Identity's refusal of it, if it refuses: nothing
+         * is asked for a request without a session cookie, as the connector asks nothing for one.
+         */
+        private SecurityKeysStep keysRefusal(String step, jakarta.servlet.http.HttpServletRequest request) {
+            String token = token(request);
+            if (token == null) {
+                return SecurityKeysStep.failed(AccountStep.SIGNED_OUT);
+            }
+            keySteps.add(step);
+            keyCallers.add(token + " " + described(Browser.of(request)));
+            if (outOfReach) {
+                throw new IdentityUnavailableException("Velode Identity could not be reached", null);
+            }
+            return keysError != null ? SecurityKeysStep.failed(keysError) : null;
+        }
+
+        private static String token(jakarta.servlet.http.HttpServletRequest request) {
+            return request.getCookies() == null ? null : java.util.Arrays.stream(request.getCookies())
+                .filter(cookie -> VelodeIdentity.SESSION_COOKIE.equals(cookie.getName()))
+                .map(Cookie::getValue).findFirst().orElse(null);
+        }
+
+        @Override
+        public Optional<SharedSignIn> shareSignIn(IdentitySession session, Browser browser) {
+            shared.add(session.token() + " " + described(browser));
+            if (sharingOutOfReach) {
+                throw new IdentityUnavailableException("Velode Identity could not be reached", null);
+            }
+            return Optional.ofNullable(sharedSignIn);
+        }
+
+        /** Only the shared sign-in of the tests gets a session, unless a test says what Identity answers. */
+        @Override
+        public LoginStep signInWithSharedSignIn(String ssoToken, Browser browser) {
+            traded.add(ssoToken + " " + described(browser));
+            if (tradeOutOfReach) {
+                throw new IdentityUnavailableException("Velode Identity could not be reached", null);
+            }
+            if (tradeAnswer != null) {
+                return tradeAnswer;
+            }
+            return SSO_TOKEN.equals(ssoToken) ? done() : new LoginStep(null, null, null, LoginStep.INVALID_SSO_SESSION);
+        }
+
+        /** A sign-in that is done, with the session of the tests. */
+        private static LoginStep done() {
+            return new LoginStep(LoginStep.Next.DONE, null, session(), null);
         }
 
         private static IdentitySession session() {

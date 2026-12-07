@@ -66,6 +66,11 @@ fragment, or the application does not start.
 `velode.identity.signed-out-page` is the path of the application a sign-out leaves the browser at (default `/`),
 under the same rules.
 
+`velode.identity.sso-domain` is the domain the application shares its sign-in under, such as `example.com` for
+`app.example.com`; see [one sign-in for applications under one domain](#one-sign-in-for-applications-under-one-domain).
+It must be the host of `velode.identity.app-url` or a parent domain of it, or the application does not start.
+Unset, the application shares nothing.
+
 `velode.identity.verification-cache-size` is how many sessions a replica remembers at once (default `100000`, about
 a hundred bytes each). When it is full the remembered sessions keep being answered from memory and the others are
 asked about on every call, so set it above the number of users at work on one replica.
@@ -168,8 +173,8 @@ themselves.
 
 ### Provider Buttons On Your Own Page (Headless)
 
-The same page can offer "Continue with Google" for the providers the organization has turned on, which `options`
-lists in `providers` (`["google"]`, or `[]`). The browser never visits Identity: it goes to the provider and comes back
+The same page can offer "Continue with Google", GitHub or Apple for the providers the organization has turned on,
+which `options` lists in `providers` (`["google", "github"]`, or `[]`). The browser never visits Identity: it goes to the provider and comes back
 to the application, and the connector hands the result to Identity, which trades it with the provider and applies the
 same account, lockout, second-factor and access rules as its own provider sign-in. Requires Identity with the headless
 provider steps of the `login-flow` protocol; against an older one `providers` is empty and `oauth-start` answers
@@ -206,6 +211,11 @@ which the connector serves and which answers `303`:
 `TURNSTILE_REJECTED`, `VALIDATION_ERROR`, `LOCKED`, `RATE_LIMITED`, and `INVALID_REDIRECT_URI`, `NOT_CONNECTED` or
 `IDENTITY_UNAVAILABLE` (`503`).
 
+A provider that returns with a form instead of an address, as Apple does, posts it to the same path. The connector
+answers `303` to `GET /velode-identity/oauth/callback` with the form's `state`, `code` and `error`, because the flow
+cookie does not travel with another site's form and does with the navigation that follows. With Spring Security,
+exclude `POST /velode-identity/oauth/callback` from CSRF: the provider cannot send the application's token.
+
 In the provider's console, such as the organization's OAuth client in Google Cloud, add the application's callback
 as an authorized redirect URI: `{app-url}/velode-identity/oauth/callback`, for example
 `https://app.example.com/velode-identity/oauth/callback`. Identity only starts a sign-in for that address of the
@@ -213,6 +223,39 @@ application's own origin. With Spring Security, permit `GET /velode-identity/oau
 `/velode-identity/**` covers it); it needs no CSRF exclusion, and `/velode-identity/flow/**`, where `oauth-start`
 lives, is already excluded or sends the CSRF header. `VelodeIdentity` offers `startOAuthLogin` and
 `completeOAuthLogin`, and `LoginOptions.providers()`, for applications that keep the flow themselves.
+
+## One Sign-In For Applications Under One Domain
+
+Applications of one organization that live under one domain, such as `shop.example.com` and `office.example.com`,
+can share a sign-in: the user signs in to one and enters the others without signing in again. The browser never
+visits Identity. Each application opts in with the same setting, and the organization's application domains in the
+Identity panel must include the domain or a parent of it:
+
+```yaml
+velode:
+  identity:
+    sso-domain: example.com
+```
+
+- When a user signs in on the application's own page, the connector asks Identity to share that sign-in and keeps
+  its token in the `__Secure-velode_identity_sso` cookie of the domain: `HttpOnly`, `Secure`, `SameSite=Lax`. The
+  token is no session: no application accepts it as one.
+- An application that finds no session sends the browser to `GET /velode-identity/sso?returnTo=/calendar`. With a
+  shared sign-in in force the connector trades its token for a session of this application and answers `303` to
+  `returnTo`, a path of the application (`/` otherwise). Without one, or when Identity refuses it, it answers `303`
+  to `{login-page}?returnTo=…`, with `&error=ACCESS_DENIED` when this application does not admit the user. Send the
+  browser there from the routes that need a user, never from the sign-in page itself, so a failed attempt ends on
+  the sign-in page.
+- Signing out of any of the applications ends the shared sign-in and the sessions the others got from it. The
+  others notice within `velode.identity.verification-cache`.
+- A session obtained this way lasts no longer than the sign-in it came from, and counts as old as that sign-in
+  where Identity asks for a recent one.
+
+Each application still decides what its user may do, and Identity still applies each application's access policy:
+sharing a sign-in gives nobody access to an application that does not admit them. Applications under different
+registrable domains cannot share a sign-in, since no cookie reaches both. `VelodeIdentity` offers `shareSignIn` and
+`signInWithSharedSignIn` for applications that keep the session themselves. Read
+[the security notes](security.md#shared-sign-in) before turning it on.
 
 ## Two-Step Verification In Your Settings
 
@@ -253,3 +296,39 @@ Failures answer `{"error": CODE}`: `SIGNED_OUT` or `INVALID_SESSION` (`401`), `I
 sign-in steps. `VelodeIdentity` offers the same steps as `secondFactor`, `startAuthenticatorSetup`,
 `resendAuthenticatorCode`, `confirmAuthenticator` and `disableAuthenticator`, each taking the request that carries
 the session cookie.
+
+### Security Keys In Your Settings
+
+The same page can list the user's security keys, add one and remove one. Requires Identity with the security-key
+steps of the `account` protocol, and the application must live under one of the organization's application
+domains (`available` says so).
+
+| Request | Body | Success |
+| --- | --- | --- |
+| `GET /velode-identity/account/security-keys` | — | `{"available": bool, "keys": [{"id", "name", "createdAt", "lastUsedAt"?, "usable"}]}` |
+| `POST /velode-identity/account/security-keys/registration-options` | `{}` | `{"options"}` |
+| `POST /velode-identity/account/security-keys/register` | `{"name", "credential"}` | the list |
+| `POST /velode-identity/account/security-keys/remove` | `{"keyId"}` | the list |
+
+```html
+<script src="/velode-identity/webauthn.js"></script>
+```
+
+```js
+const answer = await VelodeIdentityKeys.register("Office key"); // the list, or {"error": ...}
+if (answer.error === "RECENT_AUTHENTICATION_REQUIRED") { /* ask the user to sign in again, then retry */ }
+await account("security-keys/remove", { keyId });
+```
+
+`VelodeIdentityKeys.register(name)` asks for the options, has the browser create the key and sends it; it answers
+`CANCELLED` when the user closes the browser's dialog and `UNSUPPORTED` when the browser cannot use keys. An open
+session alone does not prove who is at the keyboard, so adding and removing a key need a sign-in in this application
+a short while ago (15 minutes unless Identity is configured otherwise; a session obtained from a
+[shared sign-in](#one-sign-in-for-applications-under-one-domain) is as old as that sign-in). Otherwise Identity
+answers `RECENT_AUTHENTICATION_REQUIRED` (`403`): sign the user out and in again, then repeat. A key with
+`usable: false` was added under another domain; it does not sign here and can still be removed. `register` accepts
+up to 32 KB. Other failures: `SECURITY_KEYS_UNAVAILABLE`, `INVALID_NAME` or `INVALID_CREDENTIAL` (`400`),
+`KEY_NOT_FOUND` (`404`), `ALREADY_REGISTERED`, `TOO_MANY_KEYS` or `ADMIN_FACTOR_REQUIRED` (`409`: an administrator
+of Identity itself must keep a factor that works on Identity's own pages), and those of the steps above.
+`VelodeIdentity` offers `securityKeys`, `securityKeyRegistrationOptions`, `registerSecurityKey` and
+`removeSecurityKey`.

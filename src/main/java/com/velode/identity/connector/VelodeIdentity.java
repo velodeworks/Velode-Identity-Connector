@@ -9,6 +9,7 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -41,6 +42,8 @@ public class VelodeIdentity {
     static final Pattern PROVIDER = Pattern.compile("[a-z0-9-]{1,32}");
     /** Identity's flow secrets are unpadded base64url; anything else is not one it issued. */
     private static final Pattern FLOW_SECRET = Pattern.compile("[A-Za-z0-9_-]{1,256}");
+    /** The token of a shared sign-in is unpadded base64url of 32 bytes or more; anything shorter is not one. */
+    private static final Pattern SSO_TOKEN = Pattern.compile("[A-Za-z0-9_-]{43,256}");
 
     private final VelodeIdentityProperties properties;
     private final ConnectionManager connections;
@@ -229,6 +232,81 @@ public class VelodeIdentity {
         return accountStep("/account/authenticator/disable", request, fields("code", code));
     }
 
+    /**
+     * The security keys of the user signed in through the connector's web endpoints, and whether this application
+     * can add one: it must live under one of the organization's application domains.
+     */
+    public SecurityKeysStep securityKeys(HttpServletRequest request) {
+        return securityKeysStep("/account/security-keys", request, fields());
+    }
+
+    /**
+     * What the browser needs to create a key for the signed-in user: {@link SecurityKeysStep#options()}. Identity
+     * answers {@code RECENT_AUTHENTICATION_REQUIRED} unless the user signed in a short while ago, because an open
+     * session alone does not prove who is at the keyboard; the application then asks the user to sign in again.
+     */
+    public SecurityKeysStep securityKeyRegistrationOptions(HttpServletRequest request) {
+        SecurityKeysStep step = securityKeysStep("/account/security-keys/registration-options", request, fields());
+        return step.failed() || step.options() != null ? step : SecurityKeysStep.failed(AccountStep.ACCOUNT_FAILED);
+    }
+
+    /**
+     * Adds the key the browser created for the options of {@link #securityKeyRegistrationOptions}.
+     *
+     * @param name what the user calls the key, 64 characters at most
+     * @param credential the browser's PublicKeyCredential as JSON text
+     */
+    public SecurityKeysStep registerSecurityKey(HttpServletRequest request, String name, String credential) {
+        return securityKeysStep(
+            "/account/security-keys/register", request, fields("name", name, "credential", credential));
+    }
+
+    /** Removes one of the user's keys, under the same recent sign-in rule as adding one. */
+    public SecurityKeysStep removeSecurityKey(HttpServletRequest request, UUID keyId) {
+        return securityKeysStep(
+            "/account/security-keys/remove", request, fields("keyId", keyId == null ? null : keyId.toString()));
+    }
+
+    private SecurityKeysStep securityKeysStep(String path, HttpServletRequest request, Map<String, String> fields) {
+        Optional<String> token = sessionToken(request);
+        if (token.isEmpty()) {
+            return SecurityKeysStep.failed(AccountStep.SIGNED_OUT);
+        }
+        fields.put("token", token.get());
+        Browser.of(request).describe(fields);
+        Optional<Response> sent = send(path, fields);
+        if (sent.isEmpty()) {
+            return SecurityKeysStep.failed(LoginStep.NOT_CONNECTED);
+        }
+        Response response = sent.get();
+        if (response.status() != 200) {
+            return SecurityKeysStep.failed(
+                response.text("error") == null ? AccountStep.ACCOUNT_FAILED : response.text("error"));
+        }
+        List<SecurityKey> keys = new ArrayList<>();
+        for (Map<?, ?> key : response.objects("keys")) {
+            try {
+                keys.add(new SecurityKey(
+                    UUID.fromString(String.valueOf(key.get("id"))), String.valueOf(key.get("name")),
+                    Instant.parse(String.valueOf(key.get("createdAt"))), instant(key.get("lastUsedAt")),
+                    Boolean.parseBoolean(String.valueOf(key.get("usable")))));
+            } catch (IllegalArgumentException | DateTimeParseException exception) {
+                return SecurityKeysStep.failed(AccountStep.ACCOUNT_FAILED);
+            }
+        }
+        return new SecurityKeysStep(
+            Boolean.parseBoolean(response.text("available")), List.copyOf(keys), options(response), null);
+    }
+
+    /** A moment Identity may leave out. */
+    private static Instant instant(Object value) {
+        try {
+            return value == null ? null : Instant.parse(value.toString());
+        } catch (DateTimeParseException exception) {
+            return null;
+        }
+    }
+
     private AccountStep accountStep(String path, HttpServletRequest request, Map<String, String> fields) {
         Optional<String> token = sessionToken(request);
         if (token.isEmpty()) {
@@ -348,6 +426,50 @@ public class VelodeIdentity {
         }
         return loginStep("/login-flow/oauth-callback", flow, browser.describe(fields(
             "state", state, "code", code, "error", error, "iss", issuer)));
+    }
+
+    /**
+     * Shares the sign-in a session just came from with the organization's other applications under
+     * {@code velode.identity.sso-domain}: the token to keep in a cookie of that domain. Empty when no domain is
+     * configured, and when Identity declines: the session is not fresh from a sign-in of its own, or the
+     * organization does not list the domain.
+     *
+     * @param browser the browser this request serves
+     */
+    public Optional<SharedSignIn> shareSignIn(IdentitySession session, Browser browser) {
+        if (properties.ssoDomain() == null || session == null) {
+            return Optional.empty();
+        }
+        return send("/login-flow/sso-start", browser.describe(fields(
+            "token", session.token(), "ssoDomain", properties.ssoDomain())))
+            .filter(response -> response.status() == 200)
+            .flatMap(response -> {
+                String token = response.text("ssoToken");
+                try {
+                    return token == null || !SSO_TOKEN.matcher(token).matches()
+                        ? Optional.<SharedSignIn>empty()
+                        : Optional.of(new SharedSignIn(token, Instant.parse(String.valueOf(response.text("expiresAt")))));
+                } catch (DateTimeParseException exception) {
+                    return Optional.empty();
+                }
+            });
+    }
+
+    /**
+     * Signs the browser in with the sign-in it shares with the organization's other applications under
+     * {@code velode.identity.sso-domain}. Identity answers {@code DONE} with a session of this application when the
+     * shared sign-in is in force and this application admits its user; {@code INVALID_SSO_SESSION} means the token
+     * is of no use any more and {@code ACCESS_DENIED} that this application does not admit the user.
+     *
+     * @param ssoToken the token {@link #shareSignIn} answered in another application, as the browser's cookie holds it
+     * @param browser the browser this request serves
+     */
+    public LoginStep signInWithSharedSignIn(String ssoToken, Browser browser) {
+        if (properties.ssoDomain() == null || ssoToken == null || !SSO_TOKEN.matcher(ssoToken).matches()) {
+            return LoginStep.failed(LoginStep.INVALID_SSO_SESSION);
+        }
+        return loginStep("/login-flow/sso", null, browser.describe(fields(
+            "ssoToken", ssoToken, "ssoDomain", properties.ssoDomain())));
     }
 
     /** The provider's page receives the user's sign-in, so it is only followed over HTTPS. */
@@ -471,8 +593,7 @@ public class VelodeIdentity {
 
     /** What the browser signs: the text of a JSON object, or null for anything else Identity answers there. */
     private static String options(Response response) {
-        String options = response.text("options");
-        return options != null && options.startsWith("{") ? options : null;
+        return response.data().get("options") instanceof String options && options.startsWith("{") ? options : null;
     }
 
     /** The flow Identity started, or the one in progress when it did not name a new one. */
@@ -703,6 +824,9 @@ public class VelodeIdentity {
         /** Identity gave no usable answer, or did not confirm the session it issued. */
         public static final String LOGIN_FAILED = "LOGIN_FAILED";
 
+        /** The shared sign-in the browser holds is of no use any more: it ended, or was never one. */
+        public static final String INVALID_SSO_SESSION = "INVALID_SSO_SESSION";
+
         static LoginStep failed(String error) {
             return new LoginStep(null, null, null, error);
         }
@@ -730,6 +854,53 @@ public class VelodeIdentity {
      * @param securityKeys whether the user has security keys
      */
     public record SecondFactor(boolean authenticator, boolean securityKeys) {
+    }
+
+    /**
+     * A sign-in the organization's applications under one domain share.
+     *
+     * @param token what the browser's cookie of that domain holds; it is no session of any application
+     * @param expiresAt when the sign-in ends
+     */
+    public record SharedSignIn(String token, Instant expiresAt) {
+
+        @Override
+        public String toString() {
+            return "SharedSignIn[expiresAt=" + expiresAt + "]";
+        }
+    }
+
+    /**
+     * One of the user's security keys.
+     *
+     * @param name what the user called it
+     * @param lastUsedAt when it last signed in, or null while it never has
+     * @param usable whether it signs on this application's pages; one that does not was added under another domain
+     *     and can still be removed
+     */
+    public record SecurityKey(UUID id, String name, Instant createdAt, Instant lastUsedAt, boolean usable) {
+    }
+
+    /**
+     * What Identity decided for one step on the signed-in user's security keys.
+     *
+     * @param available whether this application can add a key
+     * @param keys the user's keys after the step, oldest first
+     * @param options what the browser creates a key from, as JSON text; only registration options answer it
+     * @param error Identity's error code, such as {@code RECENT_AUTHENTICATION_REQUIRED},
+     *     {@code SECURITY_KEYS_UNAVAILABLE}, {@code INVALID_CREDENTIAL}, {@code INVALID_NAME},
+     *     {@code ALREADY_REGISTERED}, {@code TOO_MANY_KEYS}, {@code ADMIN_FACTOR_REQUIRED} or {@code KEY_NOT_FOUND},
+     *     or one of the constants of {@link AccountStep}
+     */
+    public record SecurityKeysStep(boolean available, List<SecurityKey> keys, String options, String error) {
+
+        static SecurityKeysStep failed(String error) {
+            return new SecurityKeysStep(false, List.of(), null, error);
+        }
+
+        public boolean failed() {
+            return error != null;
+        }
     }
 
     /**
