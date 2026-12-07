@@ -39,6 +39,8 @@
   `POST /velode-identity/account/security-keys/{registration-options,register,remove}`,
   `VelodeIdentityKeys.register(name)` in `webauthn.js`, and `VelodeIdentity.securityKeys`,
   `securityKeyRegistrationOptions`, `registerSecurityKey` and `removeSecurityKey`.
+- Providers that return with a form, as Apple does: `POST /velode-identity/oauth/callback` answers `303` to the
+  same path with a GET. With Spring Security, exclude it from CSRF.
 - `velode.identity.signed-out-page`, the path of the application a sign-out leaves the browser at.
 - The browser's user agent travels to Identity with its address, so Identity's audit trail describes the user's
   browser instead of the application's server.

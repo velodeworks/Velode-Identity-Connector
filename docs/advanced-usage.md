@@ -168,8 +168,8 @@ themselves.
 
 ### Provider Buttons On Your Own Page (Headless)
 
-The same page can offer "Continue with Google" for the providers the organization has turned on, which `options`
-lists in `providers` (`["google"]`, or `[]`). The browser never visits Identity: it goes to the provider and comes back
+The same page can offer "Continue with Google", GitHub or Apple for the providers the organization has turned on,
+which `options` lists in `providers` (`["google", "github"]`, or `[]`). The browser never visits Identity: it goes to the provider and comes back
 to the application, and the connector hands the result to Identity, which trades it with the provider and applies the
 same account, lockout, second-factor and access rules as its own provider sign-in. Requires Identity with the headless
 provider steps of the `login-flow` protocol; against an older one `providers` is empty and `oauth-start` answers
@@ -205,6 +205,11 @@ which the connector serves and which answers `303`:
 `oauth-start` failures answer `{"error": CODE}` like the other steps: `PROVIDER_UNAVAILABLE` (`400`),
 `TURNSTILE_REJECTED`, `VALIDATION_ERROR`, `LOCKED`, `RATE_LIMITED`, and `INVALID_REDIRECT_URI`, `NOT_CONNECTED` or
 `IDENTITY_UNAVAILABLE` (`503`).
+
+A provider that returns with a form instead of an address, as Apple does, posts it to the same path. The connector
+answers `303` to `GET /velode-identity/oauth/callback` with the form's `state`, `code` and `error`, because the flow
+cookie does not travel with another site's form and does with the navigation that follows. With Spring Security,
+exclude `POST /velode-identity/oauth/callback` from CSRF: the provider cannot send the application's token.
 
 In the provider's console, such as the organization's OAuth client in Google Cloud, add the application's callback
 as an authorized redirect URI: `{app-url}/velode-identity/oauth/callback`, for example

@@ -122,7 +122,8 @@ and must be the application's own exactly. `authorizationUrl` is the provider's 
 PKCE challenge of a flow Identity keeps for ten minutes; the connector sends the browser there only over HTTPS.
 
 The provider returns the browser to the callback, and the connector forwards its `state`, `code`, `error` and `iss`
-parameters to `oauth-callback` as they are. Identity uses the flow once, compares the state in constant time, trades
+parameters to `oauth-callback` as they are. A provider that returns with a form is first sent back to the callback
+with a GET, so that the flow cookie comes with it. Identity uses the flow once, compares the state in constant time, trades
 the code with the provider itself, since it holds the client secret, and applies the same account, lockout,
 second-factor and access rules as its own provider sign-in. `TOTP` keeps the same flow for `/login-flow/totp`. As
 with the other steps, the connector calls `/verify` with a `DONE` session's token before handing it to the

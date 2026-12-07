@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -67,6 +68,9 @@ class VelodeIdentityFilter extends HttpFilter {
     /** The only form in which anything Identity says reaches the sign-in page's address. */
     private static final Pattern ERROR_CODE = Pattern.compile("[A-Z_]{1,40}");
     private static final int SEE_OTHER = 303;
+    /** What a provider's form may carry on to the callback's address; a name or an identity token never is. */
+    private static final List<String> OAUTH_RETURN_PARAMETERS = List.of("state", "code", "error");
+    private static final int MAX_OAUTH_PARAMETER_LENGTH = 2048;
     private static final int MAX_RETURN_TO_LENGTH = 1024;
     private static final String ACCOUNT_PATH = "/velode-identity/account/";
     private static final String SECOND_FACTOR_STEP = "second-factor";
@@ -220,9 +224,13 @@ class VelodeIdentityFilter extends HttpFilter {
         response.setHeader("Cache-Control", "no-store");
         // The address carries the provider's one-time code; no page reached from here may see it.
         response.setHeader("Referrer-Policy", "no-referrer");
+        if ("POST".equals(request.getMethod())) {
+            oauthFormPost(request, response);
+            return;
+        }
         if (!"GET".equals(request.getMethod())) {
-            response.setHeader("Allow", "GET");
-            response.sendError(HttpServletResponse.SC_METHOD_NOT_ALLOWED, "The provider returns with a GET");
+            response.setHeader("Allow", "GET, POST");
+            response.sendError(HttpServletResponse.SC_METHOD_NOT_ALLOWED, "The provider returns with a GET or a form");
             return;
         }
         Optional<FlowCookie> flow = flowCookie(request).filter(FlowCookie::fromProvider);
@@ -260,6 +268,33 @@ class VelodeIdentityFilter extends HttpFilter {
             }
             default -> signInFailed(LoginStep.LOGIN_FAILED, request, response);
         }
+    }
+
+    /**
+     * A provider that answers with a form, as Apple does, posts it from its own site, and a {@code SameSite=Lax}
+     * cookie does not follow another site's form: the flow cookie is not here. The browser is sent back to this
+     * address with a GET, a navigation the cookie does follow, carrying only what the provider's return carries in
+     * an address. Nothing is decided here, so anybody's form gets no further than the same GET would.
+     */
+    private void oauthFormPost(HttpServletRequest request, HttpServletResponse response) {
+        String type = request.getContentType();
+        if (type == null || !type.toLowerCase(Locale.ROOT).startsWith("application/x-www-form-urlencoded")) {
+            signInFailed(LoginStep.LOGIN_FAILED, request, response);
+            return;
+        }
+        StringBuilder query = new StringBuilder();
+        for (String name : OAUTH_RETURN_PARAMETERS) {
+            String value = request.getParameter(name);
+            if (value != null && !value.isEmpty() && value.length() <= MAX_OAUTH_PARAMETER_LENGTH) {
+                query.append(query.isEmpty() ? "?" : "&").append(name).append('=')
+                    .append(URLEncoder.encode(value, StandardCharsets.UTF_8));
+            }
+        }
+        if (query.isEmpty()) {
+            signInFailed(LoginStep.LOGIN_FAILED, request, response);
+            return;
+        }
+        seeOther(response, request.getContextPath() + VelodeIdentity.OAUTH_CALLBACK_PATH + query);
     }
 
     /** Ends the flow and tells the sign-in page why, only ever with a code: nothing else of the request is echoed. */

@@ -90,6 +90,9 @@ names another site, or when it carries neither header, so another site's form ca
   this browser started is the flow cookie, `HttpOnly` and `SameSite=Lax`, which top-level navigations carry, and the
   state, nonce and PKCE verifier Identity keeps and checks. Identity uses each flow once, before asking the provider,
   and keeps the provider's client secret: the application never sees it or the provider's tokens.
+- A provider's form post to the callback decides nothing: it is answered with a redirect to the same address,
+  carrying only `state`, `code` and `error`, each 2048 characters at most. The sign-in then continues as above,
+  with the flow cookie the redirect brings.
 - The callback is never cached and sends no `Referer`, so the provider's code does not leak. It only redirects:
   to `returnTo`, which accepts only paths inside the application and is checked again when the cookie is read, or to
   `velode.identity.login-page` with an error code of capital letters and underscores. Nothing else of the request or
