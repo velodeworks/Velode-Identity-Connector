@@ -31,7 +31,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
-import org.springframework.boot.json.BasicJsonParser;
 import org.springframework.boot.json.JsonParseException;
 
 /**
@@ -689,7 +688,7 @@ class VelodeIdentityFilter extends HttpFilter {
             return Map.of();
         }
         try {
-            return new BasicJsonParser().parseMap(text);
+            return IdentityClient.parse(text);
         } catch (JsonParseException exception) {
             return null;
         }
