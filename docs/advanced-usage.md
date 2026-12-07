@@ -63,33 +63,45 @@ sign-in started there returns when it needs the authenticator code or fails; see
 [provider buttons](#provider-buttons-on-your-own-page-headless). It must start with a single `/` and have no query or
 fragment, or the application does not start.
 
+`velode.identity.signed-out-page` is the path of the application a sign-out leaves the browser at (default `/`),
+under the same rules.
+
+`velode.identity.sso-domain` is the domain the application shares its sign-in under, such as `example.com` for
+`app.example.com`; see [one sign-in for applications under one domain](#one-sign-in-for-applications-under-one-domain).
+It must be the host of `velode.identity.app-url` or a parent domain of it, or the application does not start.
+Unset, the application shares nothing.
+
 `velode.identity.verification-cache-size` is how many sessions a replica remembers at once (default `100000`, about
 a hundred bytes each). When it is full the remembered sessions keep being answered from memory and the others are
 asked about on every call, so set it above the number of users at work on one replica.
 
-## Browser Flows
+## Sessions In Your Own Code
 
-`VelodeIdentity` also offers `loginUrl`, `exchange` and `verify` for applications that manage the browser flow
-themselves. `currentUser` and `verify` ask Identity and trust its confirmation for
-`velode.identity.verification-cache`, and a refusal for the same time. An application
-that signs users out by itself calls `forget(token)` so the sign-out takes effect at once, as the connector's own
-sign-out does. Every method that asks Identity throws `IdentityUnavailableException` when Identity cannot be
-reached; the connector's own sign-in addresses answer `503` in that case.
+`VelodeIdentity` also offers `verify` for applications that keep the session token themselves instead of in the
+connector's cookie. `currentUser` and `verify` ask Identity and trust its confirmation for
+`velode.identity.verification-cache`, and a refusal for the same time. `signOut(token)` ends a session at Identity;
+an application that only stops using a token calls `forget(token)` so that it is asked about again at once. Every
+method that asks Identity throws `IdentityUnavailableException` when Identity cannot be reached; the connector's
+own addresses answer `503` in that case.
 
 ## Your Own Sign-In Page
 
-An application can show email sign-in, and buttons for the organization's providers such as Google, on its own page,
-with its own design, instead of linking to Identity's page.
+An application shows email sign-in, and buttons for the organization's providers such as Google, on its own page,
+with its own design. The user's browser never visits Identity.
 Identity still decides every step; the page only collects what the user types and sends it to the connector, which
 is the only thing that talks to Identity. Requires Identity with the `login-flow` protocol.
 
 | Request | Body | Success |
 | --- | --- | --- |
-| `GET /velode-identity/flow/options` | — | `{"turnstileSiteKey", "turnstileAction"}` when Turnstile is required, and `"providers"` |
+| `GET /velode-identity/flow/options` | — | `{"turnstileSiteKey", "turnstileAction"?, "secondFactorTurnstileAction"?}` when Turnstile is required, `"providers"` and `"passkeys"` |
 | `POST /velode-identity/flow/start` | `{"email", "turnstileToken"?}` | `{"next":"EMAIL_CODE"}` |
 | `POST /velode-identity/flow/resend` | `{"turnstileToken"?}` | `{"next":"EMAIL_CODE"}` |
-| `POST /velode-identity/flow/code` | `{"code"}` | `{"next":"TOTP"}`, `{"next":"DONE"}` or `{"next":"HOSTED_LOGIN"}` |
-| `POST /velode-identity/flow/totp` | `{"code"}` | `{"next":"DONE"}` |
+| `POST /velode-identity/flow/code` | `{"code"}` | `{"next":"DONE"}`, or `{"next":"TOTP"\|"SECURITY_KEY","methods":[…]}` |
+| `POST /velode-identity/flow/totp` | `{"code", "turnstileToken"?}` | `{"next":"DONE"}` |
+| `POST /velode-identity/flow/security-key-options` | `{}` | `{"next":"SECURITY_KEY","options"}` |
+| `POST /velode-identity/flow/security-key` | `{"credential", "turnstileToken"?}` | `{"next":"DONE"}` |
+| `POST /velode-identity/flow/passkey-options` | `{}` | `{"next":"PASSKEY","options"}` |
+| `POST /velode-identity/flow/passkey` | `{"credential"}` | `{"next":"DONE"}` |
 | `POST /velode-identity/flow/oauth-start` | `{"provider", "returnTo"?, "turnstileToken"?}` | `{"next":"REDIRECT","url"}`; see [provider buttons](#provider-buttons-on-your-own-page-headless) |
 
 ```js
@@ -103,10 +115,8 @@ await step("start", { email });             // always EMAIL_CODE, so it never re
 const { next } = await step("code", { code }); // TOTP asks for the authenticator code next; DONE is signed in
 ```
 
-The flow lives in an `HttpOnly` cookie that page scripts never see; `DONE` sets the same session cookie as the
-redirect sign-in, after Identity confirms the session it issued. `HOSTED_LOGIN` means the account finishes
-on Identity's own page, as one whose only second factor is a security key does: send the browser to
-`/velode-identity/login`. Requests must be JSON and come from the page's own
+The flow lives in an `HttpOnly` cookie that page scripts never see; `DONE` sets the session cookie, after Identity
+confirms the session it issued. Requests must be JSON and come from the page's own
 origin: a `POST` whose `Origin` differs from `velode.identity.app-url`, or whose `Sec-Fetch-Site` is not
 `same-origin`, answers `403` `{"error":"CROSS_ORIGIN"}`. Serve the page from that origin. Failures answer
 `{"error": CODE}`: `INVALID_CODE` (wrong, used or expired code: ask again or restart), `TURNSTILE_REJECTED`,
@@ -114,17 +124,57 @@ origin: a `POST` whose `Origin` differs from `velode.identity.app-url`, or whose
 `NOT_CONNECTED` or `IDENTITY_UNAVAILABLE`. With Spring Security, permit `/velode-identity/**` and either exclude
 `/velode-identity/flow/**` from CSRF or send the CSRF header with these requests.
 
-When `options` names a site key, render Cloudflare Turnstile with that key and action and send its token with
-`start` and `resend`; the application's host must be in the widget's hostnames. Identity applies its limits and
-lockouts to the browser's address: behind a proxy, set `server.forward-headers-strategy` so `getRemoteAddr()` is the
-browser's. Codes for these sign-ins name the application and have no magic link. Sign-ins on an application's own
-page are not shared with other applications. `VelodeIdentity` offers the same steps as `loginOptions`, `startLogin`,
-`resendLoginCode`, `submitLoginCode` and `submitAuthenticatorCode` for applications that keep the flow themselves.
+Turnstile is the organization's, set in the Identity panel; the page renders the widget and only Identity checks
+its tokens, which must have been solved on the application's own host: add that host to the widget's hostnames in
+Cloudflare, and allow `https://challenges.cloudflare.com` in the page's `script-src` and `frame-src` when it has a
+content security policy. When `options` names `turnstileAction`, render the widget with the site key and that action
+and send its token with `start`, `resend` and `oauth-start`. When it names `secondFactorTurnstileAction`, Identity
+asks for a token after some wrong second-factor codes: `totp` then answers `TURNSTILE_REJECTED`, and the page renders
+the widget with that action and sends its token with the next code.
+
+Identity applies its limits and lockouts to the browser's address, and records it with the browser's user agent:
+behind a proxy, set `server.forward-headers-strategy` so `getRemoteAddr()` is the browser's. Codes for these sign-ins
+name the application and have no magic link. Sign-ins are not shared with other applications. `VelodeIdentity` offers
+the same steps as `loginOptions`, `startLogin`, `resendLoginCode`, `submitLoginCode` and `submitAuthenticatorCode`
+for applications that keep the flow themselves; each takes the browser the request serves, `Browser.of(request)`.
+
+### Security Keys And Passkeys
+
+An account with a second factor answers `methods` with the code step: `["TOTP"]`, `["SECURITY_KEY"]` or both, and
+`next` names the one to ask for first. For a security key, and for "Sign in with a passkey" when `options` answers
+`"passkeys": true`, load the script the connector serves from the application's own origin:
+
+```html
+<script src="/velode-identity/webauthn.js"></script>
+```
+
+```js
+if (VelodeIdentityKeys.supported()) {
+  const answer = await VelodeIdentityKeys.securityKey(turnstileToken); // the second factor of the flow in progress
+  // or: const answer = await VelodeIdentityKeys.passkey();           // a sign-in of its own, no email first
+  if (answer.next === "DONE") location.assign(returnTo); // else show answer.error
+}
+```
+
+Each call asks the connector for the options, lets the browser sign them and hands the signature back.
+`answer.error` is one of the step's codes, `INVALID_CREDENTIAL` (the key was not accepted; as a second factor it
+counts as a wrong authenticator code does), `PASSKEYS_UNAVAILABLE`, `CANCELLED` (the user closed the browser's
+dialog) or `UNSUPPORTED` (the browser cannot use keys). A page that calls the browser itself uses the four steps of
+the table: `options` is the JSON text of a `PublicKeyCredentialRequestOptionsJSON` and `credential` the JSON text of
+the browser's answer, 32 KB at most. The script is the same for every user, is cached for an hour and needs only
+`script-src 'self'` in a content security policy.
+
+A key signs for the organization's application domain the application lives under, the one set in the Identity
+panel, such as `example.com` for `app.example.com`: one key serves every application of the organization under
+that domain, and none outside it. Identity accepts a signature only from the application's exact
+`velode.identity.app-url`. `VelodeIdentity` offers `securityKeyOptions`, `submitSecurityKey`, `startPasskeyLogin`
+and `submitPasskey`, and `LoginStep.methods()` and `LoginStep.options()`, for applications that keep the flow
+themselves.
 
 ### Provider Buttons On Your Own Page (Headless)
 
-The same page can offer "Continue with Google" for the providers the organization has turned on, which `options`
-lists in `providers` (`["google"]`, or `[]`). The browser never visits Identity: it goes to the provider and comes back
+The same page can offer "Continue with Google", GitHub or Apple for the providers the organization has turned on,
+which `options` lists in `providers` (`["google", "github"]`, or `[]`). The browser never visits Identity: it goes to the provider and comes back
 to the application, and the connector hands the result to Identity, which trades it with the provider and applies the
 same account, lockout, second-factor and access rules as its own provider sign-in. Requires Identity with the headless
 provider steps of the `login-flow` protocol; against an older one `providers` is empty and `oauth-start` answers
@@ -148,11 +198,11 @@ a path of the application (`/` otherwise). The provider returns the browser to `
 which the connector serves and which answers `303`:
 
 - signed in: the session cookie is set and the browser goes to `returnTo`;
-- the account has an authenticator: to `{login-page}?step=totp&returnTo=…`, where the page sends the code to
-  `flow/totp` as for an email sign-in, with the same flow cookie;
+- the account has a second factor: to `{login-page}?step=totp&returnTo=…`, where the page sends the code to
+  `flow/totp` as for an email sign-in, with the same flow cookie, or to `{login-page}?step=security-key&returnTo=…`
+  when its only one there is a security key; `&methods=TOTP,SECURITY_KEY` is added when it can give either;
 - otherwise to `{login-page}?error=CODE`: `OAUTH_CANCELLED` (the user turned the provider down), `OAUTH_FAILED`,
-  `UNKNOWN_EMAIL`, `UNVERIFIED_EMAIL`, `AMBIGUOUS_EMAIL`, `ACCESS_DENIED`, `LOCKED`, `RATE_LIMITED`,
-  `HOSTED_LOGIN` (the account's only second factor is a security key: offer `/velode-identity/login`), `NO_FLOW`
+  `UNKNOWN_EMAIL`, `UNVERIFIED_EMAIL`, `AMBIGUOUS_EMAIL`, `ACCESS_DENIED`, `LOCKED`, `RATE_LIMITED`, `NO_FLOW`
   (the sign-in expired after 20 minutes, was already used or started in another browser), `LOGIN_FAILED`, or
   `NOT_CONNECTED` or `IDENTITY_UNAVAILABLE`.
 
@@ -161,6 +211,11 @@ which the connector serves and which answers `303`:
 `TURNSTILE_REJECTED`, `VALIDATION_ERROR`, `LOCKED`, `RATE_LIMITED`, and `INVALID_REDIRECT_URI`, `NOT_CONNECTED` or
 `IDENTITY_UNAVAILABLE` (`503`).
 
+A provider that returns with a form instead of an address, as Apple does, posts it to the same path. The connector
+answers `303` to `GET /velode-identity/oauth/callback` with the form's `state`, `code` and `error`, because the flow
+cookie does not travel with another site's form and does with the navigation that follows. With Spring Security,
+exclude `POST /velode-identity/oauth/callback` from CSRF: the provider cannot send the application's token.
+
 In the provider's console, such as the organization's OAuth client in Google Cloud, add the application's callback
 as an authorized redirect URI: `{app-url}/velode-identity/oauth/callback`, for example
 `https://app.example.com/velode-identity/oauth/callback`. Identity only starts a sign-in for that address of the
@@ -168,6 +223,39 @@ application's own origin. With Spring Security, permit `GET /velode-identity/oau
 `/velode-identity/**` covers it); it needs no CSRF exclusion, and `/velode-identity/flow/**`, where `oauth-start`
 lives, is already excluded or sends the CSRF header. `VelodeIdentity` offers `startOAuthLogin` and
 `completeOAuthLogin`, and `LoginOptions.providers()`, for applications that keep the flow themselves.
+
+## One Sign-In For Applications Under One Domain
+
+Applications of one organization that live under one domain, such as `shop.example.com` and `office.example.com`,
+can share a sign-in: the user signs in to one and enters the others without signing in again. The browser never
+visits Identity. Each application opts in with the same setting, and the organization's application domains in the
+Identity panel must include the domain or a parent of it:
+
+```yaml
+velode:
+  identity:
+    sso-domain: example.com
+```
+
+- When a user signs in on the application's own page, the connector asks Identity to share that sign-in and keeps
+  its token in the `__Secure-velode_identity_sso` cookie of the domain: `HttpOnly`, `Secure`, `SameSite=Lax`. The
+  token is no session: no application accepts it as one.
+- An application that finds no session sends the browser to `GET /velode-identity/sso?returnTo=/calendar`. With a
+  shared sign-in in force the connector trades its token for a session of this application and answers `303` to
+  `returnTo`, a path of the application (`/` otherwise). Without one, or when Identity refuses it, it answers `303`
+  to `{login-page}?returnTo=…`, with `&error=ACCESS_DENIED` when this application does not admit the user. Send the
+  browser there from the routes that need a user, never from the sign-in page itself, so a failed attempt ends on
+  the sign-in page.
+- Signing out of any of the applications ends the shared sign-in and the sessions the others got from it. The
+  others notice within `velode.identity.verification-cache`.
+- A session obtained this way lasts no longer than the sign-in it came from, and counts as old as that sign-in
+  where Identity asks for a recent one.
+
+Each application still decides what its user may do, and Identity still applies each application's access policy:
+sharing a sign-in gives nobody access to an application that does not admit them. Applications under different
+registrable domains cannot share a sign-in, since no cookie reaches both. `VelodeIdentity` offers `shareSignIn` and
+`signInWithSharedSignIn` for applications that keep the session themselves. Read
+[the security notes](security.md#shared-sign-in) before turning it on.
 
 ## Two-Step Verification In Your Settings
 
@@ -199,9 +287,8 @@ await account("authenticator/confirm", { emailCode, code }); // the code from th
 `setup` mails the user a code and answers the QR code, the key to type by hand and when the setup expires, which is
 as long as a sign-in code lasts. The setup itself stays in an `HttpOnly` cookie; starting again replaces it.
 `confirm` needs the mailed code and a code the authenticator shows, and five wrong attempts end the setup. `disable`
-needs a code the authenticator shows; wrong ones count towards the same lockout as wrong sign-in codes. Security keys
-sign only for Identity's own address, so `securityKeys` only says whether the user has any: link to Identity's account
-page for them. Requests follow the same rules as the sign-in steps: JSON, from the page's own origin, 8 KB at most.
+needs a code the authenticator shows; wrong ones count towards the same lockout as wrong sign-in codes.
+`securityKeys` says whether the user has any security key. Requests follow the same rules as the sign-in steps: JSON, from the page's own origin, 8 KB at most.
 Failures answer `{"error": CODE}`: `SIGNED_OUT` or `INVALID_SESSION` (`401`), `INVALID_EMAIL_CODE` or `INVALID_CODE`
 (`400`: ask again), `SETUP_EXPIRED` (`410`: start again), `NO_SETUP` (`400`: start first), `ALREADY_ENABLED` or
 `NOT_ENABLED` (`409`), `LOCKED`, `RATE_LIMITED`, and `MAIL_UNAVAILABLE`, `NOT_CONNECTED` or `IDENTITY_UNAVAILABLE`
@@ -209,3 +296,39 @@ Failures answer `{"error": CODE}`: `SIGNED_OUT` or `INVALID_SESSION` (`401`), `I
 sign-in steps. `VelodeIdentity` offers the same steps as `secondFactor`, `startAuthenticatorSetup`,
 `resendAuthenticatorCode`, `confirmAuthenticator` and `disableAuthenticator`, each taking the request that carries
 the session cookie.
+
+### Security Keys In Your Settings
+
+The same page can list the user's security keys, add one and remove one. Requires Identity with the security-key
+steps of the `account` protocol, and the application must live under one of the organization's application
+domains (`available` says so).
+
+| Request | Body | Success |
+| --- | --- | --- |
+| `GET /velode-identity/account/security-keys` | — | `{"available": bool, "keys": [{"id", "name", "createdAt", "lastUsedAt"?, "usable"}]}` |
+| `POST /velode-identity/account/security-keys/registration-options` | `{}` | `{"options"}` |
+| `POST /velode-identity/account/security-keys/register` | `{"name", "credential"}` | the list |
+| `POST /velode-identity/account/security-keys/remove` | `{"keyId"}` | the list |
+
+```html
+<script src="/velode-identity/webauthn.js"></script>
+```
+
+```js
+const answer = await VelodeIdentityKeys.register("Office key"); // the list, or {"error": ...}
+if (answer.error === "RECENT_AUTHENTICATION_REQUIRED") { /* ask the user to sign in again, then retry */ }
+await account("security-keys/remove", { keyId });
+```
+
+`VelodeIdentityKeys.register(name)` asks for the options, has the browser create the key and sends it; it answers
+`CANCELLED` when the user closes the browser's dialog and `UNSUPPORTED` when the browser cannot use keys. An open
+session alone does not prove who is at the keyboard, so adding and removing a key need a sign-in in this application
+a short while ago (15 minutes unless Identity is configured otherwise; a session obtained from a
+[shared sign-in](#one-sign-in-for-applications-under-one-domain) is as old as that sign-in). Otherwise Identity
+answers `RECENT_AUTHENTICATION_REQUIRED` (`403`): sign the user out and in again, then repeat. A key with
+`usable: false` was added under another domain; it does not sign here and can still be removed. `register` accepts
+up to 32 KB. Other failures: `SECURITY_KEYS_UNAVAILABLE`, `INVALID_NAME` or `INVALID_CREDENTIAL` (`400`),
+`KEY_NOT_FOUND` (`404`), `ALREADY_REGISTERED`, `TOO_MANY_KEYS` or `ADMIN_FACTOR_REQUIRED` (`409`: an administrator
+of Identity itself must keep a factor that works on Identity's own pages), and those of the steps above.
+`VelodeIdentity` offers `securityKeys`, `securityKeyRegistrationOptions`, `registerSecurityKey` and
+`removeSecurityKey`.

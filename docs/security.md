@@ -36,7 +36,9 @@ with the panel. The connector never logs the key, the invitation, flow secrets o
 ## Transport
 
 `velode.identity.url` and `velode.identity.app-url` must use `https`, or the application does not start.
-Plain `http` is accepted only for `localhost`, `127.0.0.1` and `[::1]` during development. The connector never follows
+Plain `http` is accepted only for `localhost`, `127.0.0.1` and `[::1]` during development. Only the application's
+server calls `velode.identity.url`, and no answer of the connector sends a browser to Identity, so that address may
+be one only the server reaches; it still must present a certificate the server trusts. The connector never follows
 redirects from Identity, so the key is only ever sent to the configured address. It reads at most 64 KB of an
 answer, many times what Identity sends, and treats a longer one as Identity being out of reach.
 
@@ -50,20 +52,13 @@ memory, under a digest of the token and never the token itself, and only when Id
 nothing is remembered when Identity is busy, failing or out of reach.
 
 Signing out is a `POST` to `/velode-identity/logout`. It makes Identity stop accepting the token, clears the
-application's cookie and what the connector remembered about its session, and sends the browser by Identity, which
-ends the user's own sign-in to the organization.
+application's cookie and what the connector remembered about its session, and leaves the browser at
+`velode.identity.signed-out-page`, a path of the application.
 Any other method answers `405`, because another site can make a browser follow a link with the session cookie.
 A `POST` is refused with `403` when its `Origin` differs from `velode.identity.app-url`, when its `Sec-Fetch-Site`
 names another site, or when it carries neither header, so another site's form cannot sign a user out either.
 
 ## Sign-In Endpoints
-
-**Redirect sign-in** (`/velode-identity/login` and `/velode-identity/callback`):
-
-- Each sign-in carries a fresh 192-bit `state`, bound to an `HttpOnly` cookie for ten minutes and compared in constant
-  time, so another site cannot complete a sign-in in the user's browser.
-- `returnTo` only accepts paths inside the application; anything else returns the user to `/`.
-- The callback is never cached and sends no `Referer`, so the one-time code does not leak.
 
 **The application's own sign-in page** (`/velode-identity/flow/*`):
 
@@ -72,7 +67,19 @@ names another site, or when it carries neither header, so another site's form ca
   refused with `403 CROSS_ORIGIN`.
 - The flow lives in an `HttpOnly` cookie for 20 minutes; page scripts never see it.
 - A session is set only after Identity confirms that the token it issued belongs to the same user.
-- Identity applies Turnstile, rate limits and lockouts to the browser's address.
+- Identity applies Turnstile, rate limits and lockouts to the browser's address. The page renders the Turnstile
+  widget; only Identity, which keeps its secret, checks the token, and only for the application's own host.
+
+**Security keys and passkeys** (`/velode-identity/flow/security-key*`, `/velode-identity/flow/passkey*` and
+`/velode-identity/webauthn.js`):
+
+- The browser signs on the application's own page, for the organization's application domain the application
+  lives under; Identity makes the challenge, uses it once and accepts a signature only from the application's exact
+  origin. The connector passes the options and the signature through and verifies nothing itself.
+- A passkey signs in only when the key verified its user with a PIN or biometric; a security key that is not accepted
+  as a second factor counts as a wrong authenticator code does.
+- The script is a static file of the connector, served from the application's origin with `nosniff`. It calls only
+  the connector's steps of the same origin.
 
 **Provider sign-in on the application's own page** (`/velode-identity/flow/oauth-start` and
 `/velode-identity/oauth/callback`):
@@ -83,6 +90,9 @@ names another site, or when it carries neither header, so another site's form ca
   this browser started is the flow cookie, `HttpOnly` and `SameSite=Lax`, which top-level navigations carry, and the
   state, nonce and PKCE verifier Identity keeps and checks. Identity uses each flow once, before asking the provider,
   and keeps the provider's client secret: the application never sees it or the provider's tokens.
+- A provider's form post to the callback decides nothing: it is answered with a redirect to the same address,
+  carrying only `state`, `code` and `error`, each 2048 characters at most. The sign-in then continues as above,
+  with the flow cookie the redirect brings.
 - The callback is never cached and sends no `Referer`, so the provider's code does not leak. It only redirects:
   to `returnTo`, which accepts only paths inside the application and is checked again when the cookie is read, or to
   `velode.identity.login-page` with an error code of capital letters and underscores. Nothing else of the request or
@@ -94,6 +104,28 @@ names another site, or when it carries neither header, so another site's form ca
 - Turning the authenticator on needs a code mailed to the user as well as one of the new authenticator, so an open
   session alone cannot replace the user's second factor; turning it off needs a code of the authenticator.
 - The setup lives in an `HttpOnly` cookie until it expires or is confirmed; Identity keeps only hashes of it.
+- Adding or removing a security key needs a session that came from a sign-in a short while ago, which Identity
+  checks: a session left open, or a stolen one, cannot add a key of its own. Identity makes the challenge, uses
+  it once and accepts a new key only from the application's exact origin.
+
+## Shared Sign-In
+
+With `velode.identity.sso-domain` set, the `__Secure-velode_identity_sso` cookie of that domain holds the token of
+a sign-in the organization's applications under it share. It is `HttpOnly`, `Secure` and `SameSite=Lax`.
+
+- **Every host under the domain receives the cookie, and any of them can set one.** Share a sign-in only under a
+  domain whose every host belongs to the organization and is trusted as the applications are: a host that reads the
+  cookie can enter each application as the user until the sign-in ends, and one that plants a cookie can sign a
+  visitor in as somebody else. Never use a domain shared with other tenants or with user-published content.
+- The token is no session. Identity keeps it hashed under a key of its own, accepts it only at the step that trades
+  it, only for an application that lives under its domain, and applies that application's access policy each time.
+- Identity shares a sign-in only for a session a few minutes old that came from a sign-in of its own, so a session
+  stolen later cannot be turned into a shared sign-in, and a shared sign-in cannot start another.
+- A shared sign-in ends when the session it came from would, three days after the sign-in, and at once when the
+  user signs out of any application that shares it. Other applications' sessions stop being accepted within
+  `velode.identity.verification-cache`.
+- `GET /velode-identity/sso` signs the browser in as the user its own cookie names and redirects only to a path of
+  the application or to the sign-in page. A wrong token counts towards the browser's rate limit at Identity.
 
 ## What The Application Must Do
 
@@ -108,7 +140,8 @@ names another site, or when it carries neither header, so another site's form ca
 - **Protect the application's own state-changing routes against CSRF.** `SameSite=Lax` stops most cross-site
   requests, but not those from sibling subdomains. With Spring Security, keep CSRF protection on for the application's
   routes; exclude `/velode-identity/flow/**` and `/velode-identity/account/**` or send the CSRF header with those requests.
-  `/velode-identity/oauth/callback` is a `GET`, which CSRF protection does not check, so it needs no exclusion.
+  `/velode-identity/oauth/callback` and `/velode-identity/sso` are read with a `GET`, which CSRF protection does
+  not check; exclude `POST /velode-identity/oauth/callback` when a provider returns with a form, as Apple does.
   Spring Security checks a
   request before the connector sees it, so the sign-out form needs the same: send the CSRF token with it or exclude
   `/velode-identity/logout`.

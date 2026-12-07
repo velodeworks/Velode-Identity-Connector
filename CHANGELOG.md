@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.10.0
+
+### Upgrade Notes
+
+- Sign-in through Identity's own page is gone: the browser is never sent to Identity. An application that linked to
+  `/velode-identity/login` shows [its own sign-in page](docs/advanced-usage.md#your-own-sign-in-page) instead.
+  `/velode-identity/login` and `/velode-identity/callback` are no longer served, and `VelodeIdentity.loginUrl`,
+  `VelodeIdentity.exchange` and `LoginStep.Next.HOSTED_LOGIN` are removed.
+- Signing out no longer passes by Identity. `POST /velode-identity/logout` ends the session at Identity and answers
+  `303` to `velode.identity.signed-out-page` (default `/`); `VelodeIdentity.signOut` returns nothing. The page set
+  for the application in the Identity panel is no longer used.
+- The stored connection is no longer named after Identity's address, so `velode.identity.url` can change, to a
+  private address for example, without connecting again. Start this version once with the address the application
+  already uses: it copies the connection it finds under the earlier name. Changing the address in the same deploy
+  as the upgrade loses the connection and takes a new invitation. Replicas on the earlier version keep working
+  during the upgrade; do not leave them running across a key rotation.
+- `VelodeIdentity`'s sign-in steps take a `Browser` (address and user agent) where they took the address:
+  `Browser.of(request)`. `startAuthenticatorSetup` and `disableAuthenticator` read it from the request they are
+  given. `submitAuthenticatorCode` also takes the Turnstile token, null unless Identity asked for one.
+  `LoginOptions` has `secondFactorTurnstileAction` and no constructor without providers.
+- Against an Identity that still finishes some sign-ins on its own page, an account whose only second factor is a
+  security key registered on Identity's own pages cannot sign in from the application (`LOGIN_FAILED`): such a key
+  signs only there. The user registers a key from the application, or an administrator resets the old ones.
+- `LoginOptions` and `LoginStep` have new components; code that constructs `LoginOptions` passes `passkeys`.
+- `VelodeIdentityProperties` has a new last component, `ssoDomain`; code that constructs it passes null.
+
+### Added
+
+- Security keys and passkeys on the application's own page, against an Identity with the security-key steps of the
+  `login-flow` protocol: `POST /velode-identity/flow/{security-key-options,security-key,passkey-options,passkey}`
+  and `GET /velode-identity/webauthn.js`, a script served from the application's origin that runs them
+  (`VelodeIdentityKeys.securityKey()` and `.passkey()`). The code step and the provider callback answer `methods`,
+  and `next` may be `SECURITY_KEY`; `flow/options` answers `passkeys`. `VelodeIdentity.securityKeyOptions`,
+  `submitSecurityKey`, `startPasskeyLogin`, `submitPasskey`, `LoginStep.methods()`, `LoginStep.options()` and
+  `LoginOptions.passkeys()`.
+- Security keys from the application's own settings page, against an Identity with the security-key steps of
+  the `account` protocol: `GET /velode-identity/account/security-keys` and
+  `POST /velode-identity/account/security-keys/{registration-options,register,remove}`,
+  `VelodeIdentityKeys.register(name)` in `webauthn.js`, and `VelodeIdentity.securityKeys`,
+  `securityKeyRegistrationOptions`, `registerSecurityKey` and `removeSecurityKey`.
+- Providers that return with a form, as Apple does: `POST /velode-identity/oauth/callback` answers `303` to the
+  same path with a GET. With Spring Security, exclude it from CSRF.
+- One sign-in for the organization's applications under one domain, against an Identity with the shared sign-in
+  steps of the `login-flow` protocol: `velode.identity.sso-domain`, the `__Secure-velode_identity_sso` cookie and
+  `GET /velode-identity/sso?returnTo=…`. Signing out of one application signs the user out of the others.
+  `VelodeIdentity.shareSignIn` and `signInWithSharedSignIn`.
+- `velode.identity.signed-out-page`, the path of the application a sign-out leaves the browser at.
+- The browser's user agent travels to Identity with its address, so Identity's audit trail describes the user's
+  browser instead of the application's server.
+- `POST /velode-identity/flow/totp` accepts `turnstileToken`, which Identity asks for after some wrong codes
+  (`TURNSTILE_REJECTED`); `GET /velode-identity/flow/options` names its action in `secondFactorTurnstileAction`.
+
+### Changed
+
+- The connector needs only `apiUrl` from Identity's address document and no longer sends `callbackPath` when it
+  asks to connect.
+
+### Fixed
+
+- A field Identity answers as `null` is read as absent. It was read as the text `null`, so the sign-in options of
+  an Organization without Turnstile named a site key `null`.
+
 ## 0.9.0
 
 ### Upgrade Notes

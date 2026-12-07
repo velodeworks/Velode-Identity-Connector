@@ -9,6 +9,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -19,6 +20,9 @@ import org.springframework.boot.json.JsonParseException;
  * Sends the connector's JSON calls to one organization of Identity.
  */
 class IdentityClient {
+
+    /** Stands for a JSON null while the basic parser reads the text; no answer holds it. */
+    private static final String JSON_NULL = "__velode_identity_json_null__";
 
     private static final String KEY_HEADER = "X-Server-Connection-Key";
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
@@ -33,7 +37,7 @@ class IdentityClient {
 
     private final String organizationUrl;
     /** Read from Identity once and kept: a process that must read it again is restarted. */
-    private volatile Addresses addresses;
+    private volatile String apiUrl;
     // A redirect could carry the connection key to another host, so Identity's answer is taken as it is.
     private final HttpClient http = HttpClient.newBuilder()
         .connectTimeout(TIMEOUT)
@@ -45,14 +49,9 @@ class IdentityClient {
         this.organizationUrl = organizationUrl;
     }
 
-    /** Identity's sign-in page for the organization, to which a browser is sent. */
-    String loginUrl() {
-        return addresses().loginUrl();
-    }
-
     /** Returns the HTTP status with the {@code data} object of a success or the fields of an error. */
     Response post(String path, String key, Map<String, String> body) {
-        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(addresses().apiUrl() + path))
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(apiUrl() + path))
             .timeout(TIMEOUT)
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(json(body)));
@@ -63,12 +62,12 @@ class IdentityClient {
     }
 
     /**
-     * Where Identity says the organization is reached. Identity tells; the connector deduces nothing from the
-     * address it was given. Both addresses must be on the host of that address, since session tokens and the
-     * connection key travel to them.
+     * Where Identity says the organization's calls go. Identity tells; the connector deduces nothing from the
+     * address it was given. It must be on the host of that address, since session tokens and the connection key
+     * travel there.
      */
-    private Addresses addresses() {
-        Addresses known = addresses;
+    private String apiUrl() {
+        String known = apiUrl;
         if (known != null) {
             return known;
         }
@@ -77,33 +76,27 @@ class IdentityClient {
             .header("Accept", "application/json")
             .GET()
             .build());
-        String loginUrl = response.text("loginUrl");
-        String apiUrl = response.text("apiUrl");
+        String told = response.text("apiUrl");
         String organizationId = organizationUrl.substring(
             organizationUrl.lastIndexOf(ORGANIZATION_SEGMENT) + ORGANIZATION_SEGMENT.length());
         if (response.status() != 200 || !organizationId.equalsIgnoreCase(response.text("organizationId"))
-            || !onOrganizationHost(loginUrl) || !onOrganizationHost(apiUrl)) {
+            || !onIdentityHost(told)) {
             throw new IdentityUnavailableException("Velode Identity did not say where the organization at "
                 + organizationUrl + " is reached; check velode.identity.url and that Identity is up to date", null);
         }
-        known = new Addresses(loginUrl, apiUrl);
-        addresses = known;
-        return known;
+        apiUrl = told;
+        return told;
     }
 
-    private boolean onOrganizationHost(String candidate) {
-        return onIdentityHost(candidate) && URI.create(candidate).getRawQuery() == null;
-    }
-
-    /** Whether an address Identity names for the browser is on the host this application was given. */
-    boolean onIdentityHost(String candidate) {
+    /** Whether the address Identity names is on the host this application was given. */
+    private boolean onIdentityHost(String candidate) {
         if (candidate == null) {
             return false;
         }
         try {
             URI given = URI.create(organizationUrl);
             URI told = URI.create(candidate);
-            return told.getRawUserInfo() == null && told.getRawFragment() == null
+            return told.getRawUserInfo() == null && told.getRawFragment() == null && told.getRawQuery() == null
                 && given.getScheme().equalsIgnoreCase(told.getScheme())
                 && given.getHost().equalsIgnoreCase(told.getHost())
                 && given.getPort() == told.getPort();
@@ -138,7 +131,7 @@ class IdentityClient {
         }
         Map<String, Object> body;
         try {
-            body = new BasicJsonParser().parseMap(text);
+            body = parse(text);
         } catch (JsonParseException exception) {
             // A proxy in front of Identity answered; only the status is meaningful.
             return Map.of();
@@ -151,8 +144,61 @@ class IdentityClient {
     }
 
     /**
-     * A flat object: booleans as they are, lists as arrays of escaped text and every other value as escaped text,
-     * which is all the connector writes.
+     * Reads a JSON object. Spring's basic parser, the one every application has, reads a JSON null as the text
+     * "null", which nobody could tell from that word; here a null field is an absent one, at any depth.
+     */
+    static Map<String, Object> parse(String text) {
+        Map<String, Object> parsed = new LinkedHashMap<>();
+        new BasicJsonParser().parseMap(nullsMarked(text)).forEach((name, value) -> {
+            if (!JSON_NULL.equals(value)) {
+                parsed.put(name, withoutNulls(value));
+            }
+        });
+        return parsed;
+    }
+
+    /** Outside a text, the letters of null are only ever that literal. */
+    private static String nullsMarked(String json) {
+        StringBuilder marked = new StringBuilder(json.length());
+        boolean inText = false;
+        int index = 0;
+        while (index < json.length()) {
+            char character = json.charAt(index);
+            if (!inText && json.startsWith("null", index)) {
+                marked.append('"').append(JSON_NULL).append('"');
+                index += 4;
+            } else if (inText && character == '\\' && index + 1 < json.length()) {
+                marked.append(character).append(json.charAt(index + 1));
+                index += 2;
+            } else {
+                // A quotation mark opens a text or, not being escaped, closes it.
+                inText = inText != (character == '"');
+                marked.append(character);
+                index++;
+            }
+        }
+        return marked.toString();
+    }
+
+    private static Object withoutNulls(Object value) {
+        if (value instanceof Map<?, ?> object) {
+            Map<String, Object> kept = new LinkedHashMap<>();
+            object.forEach((name, field) -> {
+                if (!JSON_NULL.equals(field)) {
+                    kept.put(String.valueOf(name), withoutNulls(field));
+                }
+            });
+            return kept;
+        }
+        if (value instanceof List<?> values) {
+            return values.stream().filter(element -> !JSON_NULL.equals(element)).map(IdentityClient::withoutNulls).toList();
+        }
+        return value;
+    }
+
+    /**
+     * An object: booleans as they are, lists as arrays, objects inside them as objects and every other value as
+     * escaped text, which is all the connector writes.
      */
     static String json(Map<String, ?> body) {
         return body.entrySet().stream()
@@ -163,6 +209,11 @@ class IdentityClient {
     private static String value(Object value) {
         if (value instanceof Boolean flag) {
             return flag.toString();
+        }
+        if (value instanceof Map<?, ?> object) {
+            return object.entrySet().stream()
+                .map(entry -> '"' + escape(String.valueOf(entry.getKey())) + "\":" + value(entry.getValue()))
+                .collect(Collectors.joining(",", "{", "}"));
         }
         if (value instanceof Collection<?> values) {
             return values.stream().map(IdentityClient::value).collect(Collectors.joining(",", "[", "]"));
@@ -182,9 +233,6 @@ class IdentityClient {
             }
         }
         return escaped.toString();
-    }
-
-    private record Addresses(String loginUrl, String apiUrl) {
     }
 
     record Response(int status, Map<String, Object> data) {
@@ -208,6 +256,13 @@ class IdentityClient {
         List<String> texts(String field) {
             return data.get(field) instanceof List<?> values
                 ? values.stream().filter(String.class::isInstance).map(String.class::cast).toList()
+                : List.of();
+        }
+
+        /** The objects of an array field; empty when the field is missing or not an array. */
+        List<Map<?, ?>> objects(String field) {
+            return data.get(field) instanceof List<?> values
+                ? values.stream().filter(Map.class::isInstance).<Map<?, ?>>map(Map.class::cast).toList()
                 : List.of();
         }
     }

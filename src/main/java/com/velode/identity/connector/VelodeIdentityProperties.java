@@ -24,11 +24,12 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *     address; only needed to ask for a new connection
  * @param loginPage path of this application's own sign-in page, where a provider sign-in that needs another step or
  *     failed returns the browser; defaults to {@code /login}
+ * @param signedOutPage path of this application a sign-out leaves the browser at; defaults to {@code /}
  */
 @ConfigurationProperties(prefix = "velode.identity")
 public record VelodeIdentityProperties(
     String url, String appUrl, String name, Duration keyRotation, Duration verificationCache, Integer verificationCacheSize,
-    String invitation, String loginPage
+    String invitation, String loginPage, String signedOutPage, String ssoDomain
 ) {
 
     private static final String ORGANIZATION_SEGMENT = "/o/";
@@ -41,8 +42,10 @@ public record VelodeIdentityProperties(
     private static final Duration LONGEST_VERIFICATION_CACHE = Duration.ofMinutes(1);
     private static final Set<String> LOOPBACK_HOSTS = Set.of("localhost", "127.0.0.1", "[::1]");
     private static final String DEFAULT_LOGIN_PAGE = "/login";
-    /** A path of this application only: the connector adds its own query to it and sends browsers there. */
-    private static final Pattern LOGIN_PAGE = Pattern.compile("/(?!/)[A-Za-z0-9._~!$&'()*+,;=:@%/-]*");
+    private static final String DEFAULT_SIGNED_OUT_PAGE = "/";
+    /** A path of this application only: the connector sends browsers there, adding its own query to the sign-in page. */
+    private static final Pattern PAGE = Pattern.compile("/(?!/)[A-Za-z0-9._~!$&'()*+,;=:@%/-]*");
+    private static final Pattern DOMAIN_LABEL = Pattern.compile("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?");
 
     public VelodeIdentityProperties {
         url = withoutTrailingSlash(url);
@@ -72,10 +75,30 @@ public record VelodeIdentityProperties(
                 + " panel: 43 letters, digits, hyphens or underscores");
         }
         loginPage = loginPage == null || loginPage.isBlank() ? DEFAULT_LOGIN_PAGE : loginPage.trim();
-        if (!LOGIN_PAGE.matcher(loginPage).matches()) {
+        if (!PAGE.matcher(loginPage).matches()) {
             throw new IllegalStateException("velode.identity.login-page must be a path of this application, such as"
                 + " /login, without a query or fragment");
         }
+        signedOutPage = signedOutPage == null || signedOutPage.isBlank() ? DEFAULT_SIGNED_OUT_PAGE : signedOutPage.trim();
+        if (!PAGE.matcher(signedOutPage).matches()) {
+            throw new IllegalStateException("velode.identity.signed-out-page must be a path of this application, such"
+                + " as /signed-out, without a query or fragment");
+        }
+        ssoDomain = ssoDomain == null || ssoDomain.isBlank() ? null : ssoDomain.trim().toLowerCase(Locale.ROOT);
+        if (ssoDomain != null) {
+            String host = URI.create(appUrl).getHost().toLowerCase(Locale.ROOT);
+            if (!isDomain(ssoDomain)
+                || !(host.equals(ssoDomain) || host.endsWith("." + ssoDomain))) {
+                throw new IllegalStateException("velode.identity.sso-domain must be the host of"
+                    + " velode.identity.app-url or a parent domain of it, such as example.com");
+            }
+        }
+    }
+
+    /** The organization the address names, in lower case: the same organization however the address spells it. */
+    String organizationId() {
+        return url.substring(url.lastIndexOf(ORGANIZATION_SEGMENT) + ORGANIZATION_SEGMENT.length())
+            .toLowerCase(Locale.ROOT);
     }
 
     /** The invitation is a secret until it is used or expires, so it stays out of anything that prints the settings. */
@@ -121,5 +144,19 @@ public record VelodeIdentityProperties(
         }
         String trimmed = value.trim();
         return trimmed.endsWith("/") ? trimmed.substring(0, trimmed.length() - 1) : trimmed;
+    }
+
+    /** A domain name of two labels or more whose last one is no number: a cookie cannot be shared under less. */
+    private static boolean isDomain(String domain) {
+        String[] labels = domain.split("\\.", -1);
+        if (domain.length() > 253 || labels.length < 2) {
+            return false;
+        }
+        for (String label : labels) {
+            if (!DOMAIN_LABEL.matcher(label).matches()) {
+                return false;
+            }
+        }
+        return !Character.isDigit(labels[labels.length - 1].charAt(0));
     }
 }
