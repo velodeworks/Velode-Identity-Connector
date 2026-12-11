@@ -17,9 +17,10 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * @param appUrl public HTTPS origin of this application
  * @param name name suggested to the administrator; defaults to {@code spring.application.name}
  * @param keyRotation how often the connector replaces its own key
- * @param verificationCache how long what Identity said about a session is trusted before Identity is asked
- *     again; zero asks on every call
- * @param verificationCacheSize sessions remembered at once at most; beyond it, the rest are asked about every time
+ * @param renewBefore how long before its access token expires a session in use is renewed; three minutes unless
+ *     configured
+ * @param outageGrace how long after it expired an access token is still taken while Identity cannot be reached to
+ *     renew it, so that users at work are not stopped by a short outage; one hour unless configured, zero never
  * @param invitation one-use invitation an administrator created in the Identity panel for this application's
  *     address; only needed to ask for a new connection
  * @param loginPage path of this application's own sign-in page, where a provider sign-in that needs another step or
@@ -28,18 +29,19 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  */
 @ConfigurationProperties(prefix = "velode.identity")
 public record VelodeIdentityProperties(
-    String url, String appUrl, String name, Duration keyRotation, Duration verificationCache, Integer verificationCacheSize,
+    String url, String appUrl, String name, Duration keyRotation, Duration renewBefore, Duration outageGrace,
     String invitation, String loginPage, String signedOutPage, String ssoDomain
 ) {
 
     private static final String ORGANIZATION_SEGMENT = "/o/";
     /** 32 random bytes as Identity writes them, in unpadded base64url. */
     private static final Pattern INVITATION = Pattern.compile("[A-Za-z0-9_-]{43}");
-    private static final Duration DEFAULT_VERIFICATION_CACHE = Duration.ofSeconds(5);
-    /** About a hundred bytes each: room for every user at work on one replica of a large application. */
-    private static final int DEFAULT_VERIFICATION_CACHE_SIZE = 100_000;
-    /** A user who lost access keeps it for this long at most, so it is kept short. */
-    private static final Duration LONGEST_VERIFICATION_CACHE = Duration.ofMinutes(1);
+    private static final Duration DEFAULT_RENEW_BEFORE = Duration.ofMinutes(3);
+    /** Identity's access tokens last fifteen minutes; renewing earlier than this would renew on every request. */
+    private static final Duration LONGEST_RENEW_BEFORE = Duration.ofMinutes(10);
+    private static final Duration DEFAULT_OUTAGE_GRACE = Duration.ofHours(1);
+    /** While Identity is unreachable a revoked session lasts this long at most, so it stays bounded. */
+    private static final Duration LONGEST_OUTAGE_GRACE = Duration.ofHours(24);
     private static final Set<String> LOOPBACK_HOSTS = Set.of("localhost", "127.0.0.1", "[::1]");
     private static final String DEFAULT_LOGIN_PAGE = "/login";
     private static final String DEFAULT_SIGNED_OUT_PAGE = "/";
@@ -51,14 +53,15 @@ public record VelodeIdentityProperties(
         url = withoutTrailingSlash(url);
         appUrl = withoutTrailingSlash(appUrl);
         keyRotation = keyRotation == null ? Duration.ofDays(30) : keyRotation;
-        verificationCache = verificationCache == null ? DEFAULT_VERIFICATION_CACHE : verificationCache;
-        if (verificationCache.isNegative() || verificationCache.compareTo(LONGEST_VERIFICATION_CACHE) > 0) {
-            throw new IllegalStateException("velode.identity.verification-cache must be between 0 and "
-                + LONGEST_VERIFICATION_CACHE.toSeconds() + " seconds");
+        renewBefore = renewBefore == null ? DEFAULT_RENEW_BEFORE : renewBefore;
+        if (renewBefore.isNegative() || renewBefore.compareTo(LONGEST_RENEW_BEFORE) > 0) {
+            throw new IllegalStateException("velode.identity.renew-before must be between 0 and "
+                + LONGEST_RENEW_BEFORE.toMinutes() + " minutes");
         }
-        verificationCacheSize = verificationCacheSize == null ? DEFAULT_VERIFICATION_CACHE_SIZE : verificationCacheSize;
-        if (verificationCacheSize < 1) {
-            throw new IllegalStateException("velode.identity.verification-cache-size must be at least 1");
+        outageGrace = outageGrace == null ? DEFAULT_OUTAGE_GRACE : outageGrace;
+        if (outageGrace.isNegative() || outageGrace.compareTo(LONGEST_OUTAGE_GRACE) > 0) {
+            throw new IllegalStateException("velode.identity.outage-grace must be between 0 and "
+                + LONGEST_OUTAGE_GRACE.toHours() + " hours");
         }
         if (url == null || !url.contains(ORGANIZATION_SEGMENT)) {
             throw new IllegalStateException(

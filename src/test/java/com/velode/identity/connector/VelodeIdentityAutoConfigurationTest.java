@@ -262,9 +262,10 @@ class VelodeIdentityAutoConfigurationTest {
                 filter.doFilter(signOut, signedOut, new MockFilterChain());
 
                 assertThat(signedOut.getStatus()).isEqualTo(303);
-                assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
+                assertThat(signedOut.getCookie(VelodeIdentity.ACCESS_COOKIE).getMaxAge()).isZero();
+                assertThat(signedOut.getCookie(VelodeIdentity.REFRESH_COOKIE).getMaxAge()).isZero();
                 assertThat(signedOut.getCookie(SSO_COOKIE)).isNull();
-                assertThat(signedOut.getCookies()).hasSize(1);
+                assertThat(signedOut.getCookies()).hasSize(2);
 
                 MockHttpServletRequest enter = new MockHttpServletRequest("GET", "/velode-identity/sso");
                 enter.setParameter("returnTo", "/calendar");

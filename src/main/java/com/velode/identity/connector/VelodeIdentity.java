@@ -2,14 +2,20 @@ package com.velode.identity.connector;
 
 import com.velode.identity.connector.ConnectionManager.Connection;
 import com.velode.identity.connector.IdentityClient.Response;
-import com.velode.identity.connector.VerifiedSessions.Remembered;
+import com.velode.identity.connector.JwtValidator.AccessToken;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -17,23 +23,26 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executor;
-import java.util.concurrent.Executors;
-import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * What a connected application asks Identity: each step of a sign-in on its own pages and who a session belongs to.
  * The user's browser never visits Identity. Identity only says who the user is and that they may enter this
  * application; the application decides the rest.
- * Every method that asks Identity throws {@link IdentityUnavailableException} when Identity cannot be reached.
+ * Who a request's user is is checked here, from the access token Identity signed, without asking Identity; the
+ * connector's filter renews that token shortly before it expires. Every method that asks Identity throws
+ * {@link IdentityUnavailableException} when Identity cannot be reached.
  */
 public class VelodeIdentity {
 
-    /** Cookie in which the connector's web endpoints keep the user's application session token. */
-    public static final String SESSION_COOKIE = "velode_identity_session_token";
+    /** Cookie in which the connector keeps the user's access token: who the user is, for a few minutes. */
+    public static final String ACCESS_COOKIE = "velode_identity_access";
+
+    /** Cookie in which the connector keeps the token that renews the access token, used once each time. */
+    public static final String REFRESH_COOKIE = "velode_identity_refresh";
 
     /** Where a provider sends the browser back after a sign-in started on this application's own page. */
     static final String OAUTH_CALLBACK_PATH = "/velode-identity/oauth/callback";
@@ -44,32 +53,30 @@ public class VelodeIdentity {
     private static final Pattern FLOW_SECRET = Pattern.compile("[A-Za-z0-9_-]{1,256}");
     /** The token of a shared sign-in is unpadded base64url of 32 bytes or more; anything shorter is not one. */
     private static final Pattern SSO_TOKEN = Pattern.compile("[A-Za-z0-9_-]{43,256}");
+    /** Who the filter found a request's user to be, so that the application's own checks agree with it. */
+    private static final String USER_ATTRIBUTE = VelodeIdentity.class.getName() + ".user";
+    /** The access token the filter renewed during the request, which the browser's cookie does not hold yet. */
+    private static final String ACCESS_ATTRIBUTE = VelodeIdentity.class.getName() + ".access";
+    private static final Logger LOGGER = LoggerFactory.getLogger(VelodeIdentity.class);
 
     private final VelodeIdentityProperties properties;
     private final ConnectionManager connections;
     private final IdentityClient client;
-    private final VerifiedSessions verified;
-    /** The sessions Identity is being asked about right now, so that each is asked about once at a time. */
-    private final Map<String, CompletableFuture<Optional<IdentityUser>>> asking = new ConcurrentHashMap<>();
-    private final Executor renewals;
+    private final JwtValidator validator;
+    private final Clock clock;
+    /** The renewals being asked for right now, so that each refresh token is used once at a time on this replica. */
+    private final Map<String, CompletableFuture<Refreshed>> refreshing = new ConcurrentHashMap<>();
 
     VelodeIdentity(VelodeIdentityProperties properties, ConnectionManager connections, IdentityClient client) {
-        this(properties, connections, client, System::nanoTime, Executors.newVirtualThreadPerTaskExecutor());
+        this(properties, connections, client, Clock.systemUTC());
     }
 
-    /**
-     * @param nanoTime a clock that only moves forward
-     * @param renewals runs the calls that confirm again a session in use, away from the request that noticed
-     */
-    VelodeIdentity(
-        VelodeIdentityProperties properties, ConnectionManager connections, IdentityClient client, LongSupplier nanoTime,
-        Executor renewals
-    ) {
+    VelodeIdentity(VelodeIdentityProperties properties, ConnectionManager connections, IdentityClient client, Clock clock) {
         this.properties = properties;
         this.connections = connections;
         this.client = client;
-        this.verified = new VerifiedSessions(properties.verificationCache(), properties.verificationCacheSize(), nanoTime);
-        this.renewals = renewals;
+        this.clock = clock;
+        this.validator = client == null ? null : new JwtValidator(client, properties.organizationId(), clock);
     }
 
     /** False until an administrator approves this application in the Identity panel. */
@@ -78,125 +85,170 @@ public class VelodeIdentity {
     }
 
     /**
-     * The user a session token belongs to, while it is valid and the user may still enter this application.
-     * What Identity says is trusted for {@code velode.identity.verification-cache} (five seconds unless
-     * configured), so a user who signs out elsewhere or loses access is refused within that time, and so is a
-     * session Identity refused. A session in use is confirmed again shortly before that time ends, away from the
-     * request, so a user who keeps working does not wait for Identity; requests that need the same answer at the
-     * same moment wait for one call.
+     * What Identity says of an access token right now: its user, while the session is in force, has not been ended
+     * anywhere and the user may still enter this application. Nothing is remembered. Use it, through
+     * {@link #verifyRemotely}, before what must not wait for the access token to expire.
      */
     public Optional<IdentityUser> verify(String token) {
         if (token == null || token.isBlank()) {
             return Optional.empty();
         }
-        if (!verified.remembers()) {
-            return ask(token);
-        }
-        String key = VerifiedSessions.key(token);
-        Remembered remembered = verified.find(key);
-        if (remembered == null) {
-            return askOnce(key, token);
-        }
-        if (remembered.dueForRenewal()) {
-            renew(key, token);
-        }
-        return Optional.ofNullable(remembered.user());
+        return send("/verify", Map.of("token", token)).filter(response -> response.status() == 200)
+            .flatMap(VelodeIdentity::user);
     }
 
     /**
-     * Stops trusting what Identity said about this token, so the next {@link #verify(String)} asks Identity.
-     * {@link #signOut(String)} does it and also ends the session at Identity.
+     * Asks Identity whether the request's user is still signed in and admitted, instead of trusting the access
+     * token: a session ended in another application, or a user who lost access, is refused at once, while
+     * {@link #currentUser} takes them until their token expires, a few minutes at most.
      */
-    public void forget(String token) {
-        if (token != null) {
-            verified.forget(VerifiedSessions.key(token));
-        }
+    public Optional<IdentityUser> verifyRemotely(HttpServletRequest request) {
+        return sessionToken(request).flatMap(this::verify);
     }
 
     /**
-     * Ends the user's session in this application: Identity stops accepting the token at once, here and in every
-     * replica. The browser goes nowhere else.
+     * Ends a session in this application: Identity stops renewing it at once, here and in every replica, and
+     * ends with it the sign-in it shares with other applications. The browser goes nowhere else.
+     *
+     * @param token the session's refresh token, or its access token
      */
     public void signOut(String token) {
         if (token == null || token.isBlank()) {
             return;
         }
-        forget(token);
         send("/session/revoke", Map.of("token", token));
     }
 
-    /** Asks Identity, or waits for the answer when another request is already asking about the same session. */
-    private Optional<IdentityUser> askOnce(String key, String token) {
-        CompletableFuture<Optional<IdentityUser>> mine = new CompletableFuture<>();
-        CompletableFuture<Optional<IdentityUser>> first = asking.putIfAbsent(key, mine);
-        if (first != null) {
-            try {
-                return first.join();
-            } catch (CompletionException exception) {
-                if (exception.getCause() instanceof RuntimeException failure) {
-                    throw failure;
-                }
-                throw exception;
-            }
+    /**
+     * The user signed in through the connector's web endpoints, from the access token Identity signed for this
+     * application: checked here, without asking Identity. A user who signs out elsewhere or loses access is
+     * refused once the token expires, within minutes; {@link #verifyRemotely} asks Identity instead.
+     */
+    public Optional<IdentityUser> currentUser(HttpServletRequest request) {
+        if (request.getAttribute(USER_ATTRIBUTE) instanceof Checked checked) {
+            return Optional.ofNullable(checked.user());
         }
-        try {
-            Optional<IdentityUser> said = askAndRemember(key, token);
-            mine.complete(said);
-            return said;
-        } catch (RuntimeException failure) {
-            mine.completeExceptionally(failure);
-            throw failure;
-        } finally {
-            asking.remove(key, mine);
-        }
+        return sessionToken(request).flatMap(token -> held(token, Duration.ZERO))
+            .filter(token -> !expired(token, clock.instant()))
+            .map(AccessToken::user);
     }
 
-    /** Confirms again a session in use while its last confirmation still stands; nobody waits for it. */
-    private void renew(String key, String token) {
-        CompletableFuture<Optional<IdentityUser>> mine = new CompletableFuture<>();
-        if (asking.putIfAbsent(key, mine) != null) {
-            return;
-        }
-        try {
-            renewals.execute(() -> {
-                try {
-                    mine.complete(askAndRemember(key, token));
-                } catch (RuntimeException failure) {
-                    // Identity could not be asked: the last confirmation stands until its time ends.
-                    mine.completeExceptionally(failure);
-                } finally {
-                    asking.remove(key, mine);
-                }
-            });
-        } catch (RuntimeException rejected) {
-            asking.remove(key, mine);
-            mine.completeExceptionally(rejected);
-        }
+    /** What the access token says, when Identity signed it for this application. */
+    private Optional<AccessToken> held(String token, Duration grace) {
+        return connections.connected().flatMap(connection -> validator.validate(token, connection.appSlug(), grace));
+    }
+
+    private static boolean expired(AccessToken token, Instant now) {
+        return now.isAfter(token.expiresAt().plus(JwtValidator.CLOCK_SKEW));
     }
 
     /**
-     * Remembers a confirmation and a refusal. Nothing is remembered when Identity was not asked, because this
-     * application is not connected, or did not answer about the session, because it is busy or failing.
+     * Renews the request's session when its access token is about to expire, has expired or is missing, and says
+     * who the request's user is from then on. The connector's filter calls it before the application sees the
+     * request and keeps what it renewed in the browser's cookies. When Identity cannot be reached, an access token
+     * that has not expired stands, and one that has stands for {@code velode.identity.outage-grace} more; one
+     * Identity refused never does.
      */
-    private Optional<IdentityUser> askAndRemember(String key, String token) {
-        Optional<Response> answered = send("/verify", Map.of("token", token));
-        Optional<IdentityUser> user = answered.filter(response -> response.status() == 200).flatMap(VelodeIdentity::user);
-        if (user.isPresent()) {
-            verified.confirm(key, user.get());
-        } else if (answered.isPresent() && answered.get().status() == 401) {
-            verified.refuse(key);
+    Renewal renew(HttpServletRequest request) {
+        String access = cookie(request, ACCESS_COOKIE);
+        String refresh = cookie(request, REFRESH_COOKIE);
+        if ((access == null && refresh == null) || connections.connected().isEmpty()) {
+            return Renewal.NONE;
         }
-        return user;
+        Instant now = clock.instant();
+        Optional<AccessToken> held = access == null ? Optional.empty() : held(access, properties.outageGrace());
+        boolean fresh = held.filter(token -> token.expiresAt().minus(properties.renewBefore()).isAfter(now)).isPresent();
+        if (fresh || refresh == null) {
+            remember(request, held.filter(token -> !expired(token, now)).map(AccessToken::user).orElse(null), null);
+            return Renewal.NONE;
+        }
+        Refreshed refreshed = refreshOnce(refresh);
+        switch (refreshed.outcome()) {
+            case RENEWED -> {
+                Optional<IdentityUser> user = held(refreshed.session().accessToken(), Duration.ZERO)
+                    .map(AccessToken::user)
+                    .filter(renewed -> renewed.userId().equals(refreshed.session().user().userId()));
+                if (user.isEmpty()) {
+                    remember(request, null, null);
+                    return Renewal.NONE;
+                }
+                remember(request, user.get(), refreshed.session().accessToken());
+                return new Renewal(refreshed.session(), false);
+            }
+            case ENDED -> {
+                remember(request, null, null);
+                return new Renewal(null, true);
+            }
+            case UNAVAILABLE -> {
+                Optional<AccessToken> standing = held;
+                if (standing.isPresent() && expired(standing.get(), now)) {
+                    LOGGER.warn("Velode Identity cannot be reached to renew a session; its access token, expired at {},"
+                        + " is taken for velode.identity.outage-grace ({})", standing.get().expiresAt(),
+                        properties.outageGrace());
+                }
+                remember(request, standing.map(AccessToken::user).orElse(null), null);
+                return Renewal.NONE;
+            }
+            default -> {
+                remember(request, null, null);
+                return Renewal.NONE;
+            }
+        }
     }
 
-    /** What Identity says about the token right now. */
-    private Optional<IdentityUser> ask(String token) {
-        return call("/verify", "token", token).flatMap(VelodeIdentity::user);
+    private static void remember(HttpServletRequest request, IdentityUser user, String access) {
+        request.setAttribute(USER_ATTRIBUTE, new Checked(user));
+        if (access != null) {
+            request.setAttribute(ACCESS_ATTRIBUTE, access);
+        }
     }
 
-    /** The user signed in through the connector's web endpoints, as {@link #verify(String)} confirms them. */
-    public Optional<IdentityUser> currentUser(HttpServletRequest request) {
-        return sessionToken(request).flatMap(this::verify);
+    /** Asks Identity to renew, or waits for the answer when another request is already renewing the same session. */
+    private Refreshed refreshOnce(String refresh) {
+        String key = digest(refresh);
+        CompletableFuture<Refreshed> mine = new CompletableFuture<>();
+        CompletableFuture<Refreshed> first = refreshing.putIfAbsent(key, mine);
+        if (first != null) {
+            return first.join();
+        }
+        Refreshed refreshed = Refreshed.UNAVAILABLE;
+        try {
+            refreshed = refresh(refresh);
+        } finally {
+            mine.complete(refreshed);
+            refreshing.remove(key, mine);
+        }
+        return refreshed;
+    }
+
+    private Refreshed refresh(String refresh) {
+        Optional<Response> sent;
+        try {
+            sent = send("/session/refresh", fields("refreshToken", refresh));
+        } catch (IdentityUnavailableException exception) {
+            return Refreshed.UNAVAILABLE;
+        }
+        if (sent.isEmpty()) {
+            return Refreshed.UNAVAILABLE;
+        }
+        Response response = sent.get();
+        if (response.status() == 200) {
+            return session(response).map(session -> new Refreshed(session, Refreshed.Outcome.RENEWED))
+                .orElse(Refreshed.REFUSED);
+        }
+        if (response.status() == 401 && "INVALID_REFRESH_TOKEN".equals(response.text("error"))) {
+            return Refreshed.ENDED;
+        }
+        return response.status() >= 500 ? Refreshed.UNAVAILABLE : Refreshed.REFUSED;
+    }
+
+    private static String digest(String token) {
+        try {
+            return HexFormat.of().formatHex(
+                MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException("SHA-256 is not available", exception);
+        }
     }
 
     /** The second factors of the user signed in through the connector's web endpoints. */
@@ -390,17 +442,26 @@ public class VelodeIdentity {
         return setup == null ? fields() : fields("setupId", setup.id().toString(), "manualKey", setup.manualKey());
     }
 
+    /** The request's access token: the one renewed during the request, or the browser's. */
     private static Optional<String> sessionToken(HttpServletRequest request) {
+        if (request.getAttribute(ACCESS_ATTRIBUTE) instanceof String renewed) {
+            return Optional.of(renewed);
+        }
+        return Optional.ofNullable(cookie(request, ACCESS_COOKIE));
+    }
+
+    /** The first value of a cookie that is not blank, or null. */
+    static String cookie(HttpServletRequest request, String name) {
         Cookie[] cookies = request.getCookies();
         if (cookies == null) {
-            return Optional.empty();
+            return null;
         }
         for (Cookie cookie : cookies) {
-            if (SESSION_COOKIE.equals(cookie.getName()) && !cookie.getValue().isBlank()) {
-                return Optional.of(cookie.getValue());
+            if (name.equals(cookie.getName()) && !cookie.getValue().isBlank()) {
+                return cookie.getValue();
             }
         }
-        return Optional.empty();
+        return null;
     }
 
     /** What this application's own sign-in page must render before {@link #startLogin}; empty until connected. */
@@ -491,7 +552,7 @@ public class VelodeIdentity {
             return Optional.empty();
         }
         return send("/login-flow/sso-start", browser.describe(fields(
-            "token", session.token(), "ssoDomain", properties.ssoDomain())))
+            "token", session.accessToken(), "ssoDomain", properties.ssoDomain())))
             .filter(response -> response.status() == 200)
             .flatMap(response -> {
                 String token = response.text("ssoToken");
@@ -663,12 +724,12 @@ public class VelodeIdentity {
         }
     }
 
-    /** A session is handed to the application only after Identity confirms its token belongs to the same user. */
+    /** A session is handed to the application only when Identity signed its access token, for the same user. */
     private LoginStep confirmed(IdentitySession session) {
-        if (ask(session.token()).filter(user -> user.userId().equals(session.user().userId())).isEmpty()) {
+        if (held(session.accessToken(), Duration.ZERO)
+            .filter(token -> token.user().userId().equals(session.user().userId())).isEmpty()) {
             return LoginStep.failed(LoginStep.LOGIN_FAILED);
         }
-        verified.confirm(VerifiedSessions.key(session.token()), session.user());
         return new LoginStep(LoginStep.Next.DONE, null, session, null);
     }
 
@@ -680,13 +741,6 @@ public class VelodeIdentity {
             }
         }
         return fields;
-    }
-
-    private Optional<Response> call(String path, String field, String value) {
-        if (value == null || value.isBlank()) {
-            return Optional.empty();
-        }
-        return send(path, Map.of(field, value)).filter(response -> response.status() == 200);
     }
 
     /** Identity's answer, or empty while this application is not connected. */
@@ -720,16 +774,19 @@ public class VelodeIdentity {
         }
     }
 
-    /** The session Identity issued, or empty when its answer lacks the user, the token or a valid expiry. */
+    /** The session Identity issued or renewed, or empty when its answer lacks the user, a token or an expiry. */
     private static Optional<IdentitySession> session(Response response) {
-        String token = response.text("sessionToken");
-        String expiresAt = response.text("expiresAt");
-        if (token == null || expiresAt == null) {
+        String access = response.text("accessToken");
+        String refresh = response.text("refreshToken");
+        if (access == null || refresh == null) {
             return Optional.empty();
         }
         try {
-            Instant expiry = Instant.parse(expiresAt);
-            return user(response).map(user -> new IdentitySession(user, token, expiry));
+            Instant accessExpiresAt = Instant.parse(String.valueOf(response.text("accessExpiresAt")));
+            Instant refreshExpiresAt = Instant.parse(String.valueOf(response.text("refreshExpiresAt")));
+            Instant sessionExpiresAt = Instant.parse(String.valueOf(response.text("sessionExpiresAt")));
+            return user(response).map(user -> new IdentitySession(
+                user, access, accessExpiresAt, refresh, refreshExpiresAt, sessionExpiresAt));
         } catch (DateTimeParseException exception) {
             return Optional.empty();
         }
@@ -871,7 +928,7 @@ public class VelodeIdentity {
         /** This application is not connected yet, so Identity cannot be asked. */
         public static final String NOT_CONNECTED = "NOT_CONNECTED";
 
-        /** Identity gave no usable answer, or did not confirm the session it issued. */
+        /** Identity gave no usable answer, or one whose access token it did not sign for the same user. */
         public static final String LOGIN_FAILED = "LOGIN_FAILED";
 
         /** The shared sign-in the browser holds is of no use any more: it ended, or was never one. */
@@ -1018,15 +1075,54 @@ public class VelodeIdentity {
     }
 
     /**
-     * A user's session in this application.
+     * A user's session in this application. The connector keeps both tokens in HttpOnly cookies.
      *
-     * @param token opaque value to keep server-side or in an HttpOnly cookie and pass to {@link #verify(String)}
+     * @param accessToken who the user is, signed by Identity and checked here until {@code accessExpiresAt}
+     * @param refreshToken what renews the access token, once, until {@code refreshExpiresAt}
+     * @param refreshExpiresAt when the session ends unless it is used before: it moves on with every renewal
+     * @param sessionExpiresAt when the session ends however much it is used, and the user signs in again
      */
-    public record IdentitySession(IdentityUser user, String token, Instant expiresAt) {
+    public record IdentitySession(
+        IdentityUser user, String accessToken, Instant accessExpiresAt, String refreshToken, Instant refreshExpiresAt,
+        Instant sessionExpiresAt
+    ) {
 
         @Override
         public String toString() {
-            return "IdentitySession[user=" + user + "]";
+            return "IdentitySession[user=" + user + ", refreshExpiresAt=" + refreshExpiresAt + "]";
+        }
+    }
+
+    /**
+     * What the filter keeps in the browser after {@link #renew}: a renewed session, or that the session ended.
+     *
+     * @param session the renewed session, or null
+     * @param ended whether Identity no longer renews the session, so its cookies only cost a call each request
+     */
+    record Renewal(IdentitySession session, boolean ended) {
+
+        static final Renewal NONE = new Renewal(null, false);
+    }
+
+    /** Who the filter found a request's user to be, null for nobody. */
+    private record Checked(IdentityUser user) {
+    }
+
+    /** What Identity answered a renewal. */
+    private record Refreshed(IdentitySession session, Outcome outcome) {
+
+        static final Refreshed ENDED = new Refreshed(null, Outcome.ENDED);
+        static final Refreshed REFUSED = new Refreshed(null, Outcome.REFUSED);
+        static final Refreshed UNAVAILABLE = new Refreshed(null, Outcome.UNAVAILABLE);
+
+        enum Outcome {
+            RENEWED,
+            /** The refresh token is of no use any more: unknown, expired, revoked or used before. */
+            ENDED,
+            /** Identity refused the renewal for another reason, such as an organization not active. */
+            REFUSED,
+            /** Identity could not be reached, did not answer, or this application is not connected. */
+            UNAVAILABLE
         }
     }
 }

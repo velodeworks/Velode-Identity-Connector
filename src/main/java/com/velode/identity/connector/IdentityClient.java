@@ -11,6 +11,7 @@ import java.time.Duration;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
 import com.nimbusds.jose.util.JSONObjectUtils;
@@ -34,7 +35,7 @@ class IdentityClient {
 
     private final String organizationUrl;
     /** Read from Identity once and kept: a process that must read it again is restarted. */
-    private volatile String apiUrl;
+    private volatile Discovery discovery;
     // A redirect could carry the connection key to another host, so Identity's answer is taken as it is.
     private final HttpClient http = HttpClient.newBuilder()
         .connectTimeout(TIMEOUT)
@@ -60,11 +61,18 @@ class IdentityClient {
 
     /**
      * Where Identity says the organization's calls go. Identity tells; the connector deduces nothing from the
-     * address it was given. It must be on the host of that address, since session tokens and the connection key
-     * travel there.
+     * address it was given. It must be on the host of that address, since tokens and the connection key travel there.
      */
     private String apiUrl() {
-        String known = apiUrl;
+        return discovery().apiUrl();
+    }
+
+    /**
+     * What Identity says of the organization: where its calls go, who signs its access tokens and where the keys
+     * that check them are published. Read once and kept: a process that must read it again is restarted.
+     */
+    Discovery discovery() {
+        Discovery known = discovery;
         if (known != null) {
             return known;
         }
@@ -74,15 +82,47 @@ class IdentityClient {
             .GET()
             .build());
         String told = response.text("apiUrl");
+        String issuer = response.text("issuer");
+        String jwksUri = response.text("jwksUri");
         String organizationId = organizationUrl.substring(
             organizationUrl.lastIndexOf(ORGANIZATION_SEGMENT) + ORGANIZATION_SEGMENT.length());
         if (response.status() != 200 || !organizationId.equalsIgnoreCase(response.text("organizationId"))
-            || !onIdentityHost(told)) {
+            || !onIdentityHost(told) || !onIdentityHost(jwksUri) || issuer == null
+            || !issuer.toLowerCase(Locale.ROOT).endsWith(ORGANIZATION_SEGMENT + organizationId.toLowerCase(Locale.ROOT))) {
             throw new IdentityUnavailableException("Velode Identity did not say where the organization at "
                 + organizationUrl + " is reached; check velode.identity.url and that Identity is up to date", null);
         }
-        apiUrl = told;
-        return told;
+        Discovery read = new Discovery(told, issuer, jwksUri);
+        discovery = read;
+        return read;
+    }
+
+    /**
+     * The keys Identity signs the organization's access tokens with, as the JSON text of a JWK set. They are public,
+     * so no key goes with the request.
+     */
+    String signingKeys() {
+        String jwksUri = discovery().jwksUri();
+        try {
+            HttpResponse<InputStream> response = http.send(HttpRequest.newBuilder(URI.create(jwksUri))
+                .timeout(TIMEOUT)
+                .header("Accept", "application/json")
+                .GET()
+                .build(), HttpResponse.BodyHandlers.ofInputStream());
+            try (InputStream answer = response.body()) {
+                byte[] bytes = answer.readNBytes(MAX_RESPONSE_BYTES + 1);
+                if (response.statusCode() != 200 || bytes.length > MAX_RESPONSE_BYTES) {
+                    throw new IdentityUnavailableException(
+                        "Velode Identity did not give the keys of the organization at " + organizationUrl, null);
+                }
+                return new String(bytes, StandardCharsets.UTF_8);
+            }
+        } catch (IOException exception) {
+            throw new IdentityUnavailableException("Velode Identity could not be reached", exception);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IdentityUnavailableException("Interrupted while calling Velode Identity", exception);
+        }
     }
 
     /** Whether the address Identity names is on the host this application was given. */
@@ -212,6 +252,14 @@ class IdentityClient {
             }
         }
         return escaped.toString();
+    }
+
+    /**
+     * @param apiUrl the base of the calls this application makes with its connection key
+     * @param issuer who signs the organization's access tokens, as their {@code iss} names it
+     * @param jwksUri where the keys that check them are published
+     */
+    record Discovery(String apiUrl, String issuer, String jwksUri) {
     }
 
     record Response(int status, Map<String, Object> data) {

@@ -10,6 +10,7 @@ import com.velode.identity.connector.VelodeIdentity.LoginFlow;
 import com.velode.identity.connector.VelodeIdentity.LoginOptions;
 import com.velode.identity.connector.VelodeIdentity.LoginStep;
 import com.velode.identity.connector.VelodeIdentity.OAuthStart;
+import com.velode.identity.connector.VelodeIdentity.Renewal;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.Cookie;
@@ -36,7 +37,8 @@ import org.springframework.boot.json.JsonParseException;
 /**
  * Serves the JSON steps of the application's own sign-in and settings pages, the address a provider returns that
  * page's sign-in to and the sign-out address, to which the application only has to post a form. No answer sends
- * the browser to Identity.
+ * the browser to Identity. Before any other request reaches the application it renews the user's session when its
+ * access token is about to expire.
  */
 class VelodeIdentityFilter extends HttpFilter {
 
@@ -126,12 +128,46 @@ class VelodeIdentityFilter extends HttpFilter {
                 if (path.startsWith(FLOW_PATH)) {
                     flow(path.substring(FLOW_PATH.length()), request, response);
                 } else if (path.startsWith(ACCOUNT_PATH)) {
+                    renew(request, response);
                     account(path.substring(ACCOUNT_PATH.length()), request, response);
                 } else {
+                    renew(request, response);
                     chain.doFilter(request, response);
                 }
             }
         }
+    }
+
+    /**
+     * Renews the session of a request whose access token is about to expire, keeping the new tokens in the browser,
+     * and drops the cookies of a session Identity ended. A request without the connector's cookies is left as it is.
+     * The application then reads who the user is from {@link VelodeIdentity#currentUser}.
+     */
+    private void renew(HttpServletRequest request, HttpServletResponse response) {
+        Renewal renewal;
+        try {
+            renewal = identity.renew(request);
+        } catch (IdentityUnavailableException exception) {
+            // Without Identity's keys nobody can be recognised; the application asks and answers for itself.
+            return;
+        }
+        if (renewal.session() != null) {
+            keep(renewal.session(), request, response);
+        } else if (renewal.ended()) {
+            drop(request, response);
+        }
+    }
+
+    /** Both tokens live as long as the session may still be renewed; the access token's own expiry is in it. */
+    private static void keep(IdentitySession session, HttpServletRequest request, HttpServletResponse response) {
+        Duration lifetime = Duration.between(Instant.now(), session.refreshExpiresAt());
+        response.addCookie(cookie(VelodeIdentity.ACCESS_COOKIE, session.accessToken(), lifetime, request));
+        response.addCookie(cookie(VelodeIdentity.REFRESH_COOKIE, session.refreshToken(), lifetime, request));
+    }
+
+    private static void drop(HttpServletRequest request, HttpServletResponse response) {
+        response.addCookie(cookie(VelodeIdentity.ACCESS_COOKIE, "", Duration.ZERO, request));
+        response.addCookie(cookie(VelodeIdentity.REFRESH_COOKIE, "", Duration.ZERO, request));
     }
 
     /**
@@ -560,7 +596,7 @@ class VelodeIdentityFilter extends HttpFilter {
     }
 
     /**
-     * The user's session goes in its cookie and the flow that led to it ends.
+     * The user's session goes in its cookies and the flow that led to it ends.
      *
      * @param share whether the user just signed in here, so that the sign-in may be shared under
      *     {@code velode.identity.sso-domain}; a session that came from a shared sign-in starts no other
@@ -568,8 +604,7 @@ class VelodeIdentityFilter extends HttpFilter {
     private void signedIn(
         IdentitySession session, HttpServletRequest request, HttpServletResponse response, boolean share
     ) {
-        Duration lifetime = Duration.between(Instant.now(), session.expiresAt());
-        response.addCookie(cookie(VelodeIdentity.SESSION_COOKIE, session.token(), lifetime, request));
+        keep(session, request, response);
         response.addCookie(cookie(FLOW_COOKIE, "", Duration.ZERO, request));
         if (!share || ssoDomain == null) {
             return;
@@ -598,6 +633,7 @@ class VelodeIdentityFilter extends HttpFilter {
         String asked = localPath(request.getParameter(RETURN_PARAMETER));
         String returnTo = asked.length() > MAX_RETURN_TO_LENGTH ? HOME : asked;
         String error = null;
+        renew(request, response);
         try {
             if (identity.currentUser(request).isPresent()) {
                 seeOther(response, request.getContextPath() + returnTo);
@@ -721,16 +757,14 @@ class VelodeIdentityFilter extends HttpFilter {
             response.sendError(HttpServletResponse.SC_FORBIDDEN, "Sign-out must start in this application");
             return;
         }
-        // The user is signed out here at once, and at Identity too: the token stops being valid everywhere. The
+        // The user is signed out here at once, and at Identity too: the session stops being renewed everywhere. The
         // browser stays in this application.
-        if (request.getCookies() != null) {
-            for (Cookie cookie : request.getCookies()) {
-                if (VelodeIdentity.SESSION_COOKIE.equals(cookie.getName())) {
-                    signOut(cookie.getValue());
-                }
-            }
+        String refresh = cookieValue(request, VelodeIdentity.REFRESH_COOKIE);
+        String token = refresh.isBlank() ? cookieValue(request, VelodeIdentity.ACCESS_COOKIE) : refresh;
+        if (!token.isBlank()) {
+            signOut(token);
         }
-        response.addCookie(cookie(VelodeIdentity.SESSION_COOKIE, "", Duration.ZERO, request));
+        drop(request, response);
         if (ssoDomain != null) {
             // Identity ended the shared sign-in with the session; without its cookie no application tries it again.
             response.addCookie(ssoCookie("", Duration.ZERO));
@@ -743,7 +777,7 @@ class VelodeIdentityFilter extends HttpFilter {
         try {
             identity.signOut(token);
         } catch (IdentityUnavailableException exception) {
-            identity.forget(token);
+            // The cookies go all the same; the access token expires within minutes.
         }
     }
 

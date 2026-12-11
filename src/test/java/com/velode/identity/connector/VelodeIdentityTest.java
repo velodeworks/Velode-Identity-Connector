@@ -1,5 +1,15 @@
 package com.velode.identity.connector;
 
+import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.ECDSASigner;
+import com.nimbusds.jose.jwk.Curve;
+import com.nimbusds.jose.jwk.ECKey;
+import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.velode.identity.connector.ConnectionManager.Connection;
@@ -38,8 +48,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.Executor;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import net.minidev.json.JSONObject;
@@ -122,6 +130,28 @@ class VelodeIdentityTest {
     private static final String NEW_CREDENTIAL = "{\"id\":\"CgsM\",\"rawId\":\"CgsM\",\"type\":\"public-key\",\"response\":"
         + "{\"clientDataJSON\":\"e30\",\"attestationObject\":\"o2NmbXQ\"},\"clientExtensionResults\":{}}";
 
+    /** Who signs the organization's access tokens, as Identity names it; not where it is reached. */
+    private static final String ISSUER = "https://iam.velode.io/o/" + ORGANIZATION;
+    private static final String SESSION_ID = "7c1e5a90-2b4d-4c6e-8f10-3a5b7c9d1e2f";
+    private static final String OTHER_USER_ID = "e2d4c6b8-0a1f-4e3d-9c5b-7a9e1d3f5b7c";
+    /** The key Identity signs with, and one it starts signing with later. */
+    private static final ECKey SIGNING_KEY = generatedKey("signing-key");
+    private static final ECKey NEXT_KEY = generatedKey("next-key");
+    /** The access token of the user's session, signed at {@link #NOW} for fifteen minutes. */
+    private static final String VALID_TOKEN = accessToken(SIGNING_KEY, USER_ID, "valid-token", NOW.plus(Duration.ofMinutes(15)));
+    /** An access token of another user, which Identity answers a sign-in with when it disowns its own answer. */
+    private static final String FORGED_TOKEN =
+        accessToken(SIGNING_KEY, OTHER_USER_ID, "forged-token", NOW.plus(Duration.ofMinutes(15)));
+    /** The access token a renewal gives, fifteen minutes after the first. */
+    private static final String RENEWED_TOKEN =
+        accessToken(SIGNING_KEY, USER_ID, "renewed-token", NOW.plus(Duration.ofMinutes(30)));
+    private static final String VALID_REFRESH = "R".repeat(43);
+    private static final String RENEWED_REFRESH = "N".repeat(43);
+    /** A refresh token of a session Identity ended. */
+    private static final String REVOKED_REFRESH = "V".repeat(43);
+    /** A refresh token of a user this application no longer admits. */
+    private static final String DENIED_REFRESH = "A".repeat(43);
+
     private final Set<String> invitations = new HashSet<>(Set.of(INVITATION));
     private final Set<String> pendingKeys = new HashSet<>();
     private final List<String> requests = new ArrayList<>();
@@ -167,6 +197,9 @@ class VelodeIdentityTest {
     private volatile Instant sharedUntil = NOW.plus(Duration.ofDays(3));
     /** The one path at which calls to Identity end without an answer, when only that one does. */
     private volatile String outOfReachAt;
+    /** The keys Identity publishes, and how many times the connector read them. */
+    private volatile JWKSet publishedKeys = new JWKSet(SIGNING_KEY.toPublicJWK());
+    private final java.util.concurrent.atomic.AtomicInteger keyReads = new java.util.concurrent.atomic.AtomicInteger();
     private volatile CountDownLatch verificationArrived;
     private volatile CountDownLatch holdVerification;
     private HttpServer identity;
@@ -179,10 +212,11 @@ class VelodeIdentityTest {
         identity = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
         identity.createContext("/api/organizations/" + ORGANIZATION, this::answer);
         identity.createContext("/o/" + ORGANIZATION + "/.well-known/velode-identity", this::tellAddresses);
+        identity.createContext("/o/" + ORGANIZATION + "/.well-known/jwks.json", this::publishKeys);
         identity.start();
         clock = new MutableClock(NOW);
         connections = manager();
-        velodeIdentity = new VelodeIdentity(properties(), connections, new IdentityClient(properties().url()));
+        velodeIdentity = new VelodeIdentity(properties(), connections, new IdentityClient(properties().url()), clock);
     }
 
     @AfterEach
@@ -195,15 +229,15 @@ class VelodeIdentityTest {
     void should_AskIdentityOnceWhereTheOrganizationIsAndRefuseAnotherHost() {
         int before = discoveries.get();
         IdentityClient client = new IdentityClient(properties().url());
-        client.post("/verify", "key", java.util.Map.of("token", "valid-token"));
-        client.post("/verify", "key", java.util.Map.of("token", "valid-token"));
+        client.post("/verify", "key", java.util.Map.of("token", VALID_TOKEN));
+        client.post("/verify", "key", java.util.Map.of("token", VALID_TOKEN));
         assertThat(discoveries.get() - before).isEqualTo(1);
         assertThat(paths).containsExactly("/verify", "/verify");
 
         toldAddresses = addresses(ORGANIZATION, "https://elsewhere.example/api/organizations/" + ORGANIZATION, null);
         IdentityClient misled = new IdentityClient(properties().url());
 
-        assertThatThrownBy(() -> misled.post("/verify", "key", java.util.Map.of("token", "valid-token")))
+        assertThatThrownBy(() -> misled.post("/verify", "key", java.util.Map.of("token", VALID_TOKEN)))
             .isInstanceOf(IdentityUnavailableException.class)
             .hasMessageContaining("velode.identity.url");
         assertThat(paths).hasSize(2);
@@ -224,7 +258,7 @@ class VelodeIdentityTest {
             int sent = paths.size();
 
             IdentityClient.Response answered = new IdentityClient(properties().url())
-                .post("/verify", "key", java.util.Map.of("token", "valid-token"));
+                .post("/verify", "key", java.util.Map.of("token", VALID_TOKEN));
 
             assertThat(answered.status()).as(String.valueOf(loginUrl)).isEqualTo(401);
             assertThat(paths).as(String.valueOf(loginUrl)).hasSize(sent + 1).last().isEqualTo("/verify");
@@ -232,7 +266,7 @@ class VelodeIdentityTest {
 
         // The address spells the organization as the panel shows it; Identity may spell it in another case.
         toldAddresses = addresses(ORGANIZATION.toUpperCase(java.util.Locale.ROOT), apiUrl, null);
-        assertThat(new IdentityClient(properties().url()).post("/verify", "key", java.util.Map.of("token", "valid-token"))
+        assertThat(new IdentityClient(properties().url()).post("/verify", "key", java.util.Map.of("token", VALID_TOKEN))
             .status()).isEqualTo(401);
     }
 
@@ -265,12 +299,18 @@ class VelodeIdentityTest {
         refused.add(addresses("0b6f1e2d-3c4a-4b5c-8d9e-0f1a2b3c4d5e", host() + path, null));
         refused.add(addresses(ORGANIZATION + "0", host() + path, null));
         refused.add(addresses(null, host() + path, null));
+        // No signer named, a signer of another organization, or signing keys published anywhere but on Identity.
+        String keys = host() + "/o/" + ORGANIZATION + "/.well-known/jwks.json";
+        refused.add(addresses(ORGANIZATION, host() + path, null, null, keys));
+        refused.add(addresses(ORGANIZATION, host() + path, null, "https://iam.velode.io/o/" + OTHER_USER_ID, keys));
+        refused.add(addresses(ORGANIZATION, host() + path, null, ISSUER, null));
+        refused.add(addresses(ORGANIZATION, host() + path, null, ISSUER, "https://elsewhere.example/jwks.json"));
 
         for (String told : refused) {
             toldAddresses = told;
             IdentityClient misled = new IdentityClient(properties().url());
 
-            assertThatThrownBy(() -> misled.post("/verify", "key", java.util.Map.of("token", "valid-token")))
+            assertThatThrownBy(() -> misled.post("/verify", "key", java.util.Map.of("token", VALID_TOKEN)))
                 .as(told)
                 .isInstanceOf(IdentityUnavailableException.class)
                 .hasMessageContaining("velode.identity.url");
@@ -306,7 +346,7 @@ class VelodeIdentityTest {
         MockHttpServletResponse code = flow(filter, "POST", "code", "{\"code\":\"55555555\"}", emailFlow);
         assertThat(code.getStatus()).isEqualTo(503);
         assertThat(code.getContentAsString()).isEqualTo("{\"error\":\"LOGIN_FAILED\"}");
-        assertThat(code.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(code.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
         assertThat(code.getHeader("Location")).isNull();
 
         Cookie providerFlow = flow(filter, "POST", "oauth-start", "{\"provider\":\"google\",\"returnTo\":\"/calendar\"}", null)
@@ -319,7 +359,7 @@ class VelodeIdentityTest {
         assertThat(failed.getStatus()).isEqualTo(303);
         assertThat(failed.getHeader("Location")).isEqualTo("/login?error=LOGIN_FAILED");
         assertThat(failed.getCookie("velode_identity_flow").getMaxAge()).isZero();
-        assertThat(failed.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(failed.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
     }
 
     /**
@@ -332,7 +372,7 @@ class VelodeIdentityTest {
         approve();
         connections.maintain();
         MockHttpServletRequest signedIn = new MockHttpServletRequest();
-        signedIn.setCookies(new jakarta.servlet.http.Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"));
+        signedIn.setCookies(new jakarta.servlet.http.Cookie(VelodeIdentity.ACCESS_COOKIE, VALID_TOKEN));
         int before = requests.size();
 
         assertThat(velodeIdentity.secondFactor(new MockHttpServletRequest()).error())
@@ -352,7 +392,7 @@ class VelodeIdentityTest {
         assertThat(velodeIdentity.confirmAuthenticator(signedIn, setup, "87654321", "123456").secondFactor().authenticator())
             .isTrue();
         MockHttpServletRequest forged = new MockHttpServletRequest();
-        forged.setCookies(new jakarta.servlet.http.Cookie(VelodeIdentity.SESSION_COOKIE, "other-token"));
+        forged.setCookies(new jakarta.servlet.http.Cookie(VelodeIdentity.ACCESS_COOKIE, "other-token"));
         assertThat(velodeIdentity.secondFactor(forged).error()).isEqualTo("INVALID_SESSION");
     }
 
@@ -364,7 +404,7 @@ class VelodeIdentityTest {
     void should_KeepTheApplicationsAccessListThroughIdentity() {
         connect();
         MockHttpServletRequest signedIn = new MockHttpServletRequest();
-        signedIn.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"));
+        signedIn.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, VALID_TOKEN));
         signedIn.setRemoteAddr(BROWSER_ADDRESS);
         int before = requests.size();
 
@@ -379,7 +419,7 @@ class VelodeIdentityTest {
             .isEqualTo("CANNOT_REMOVE_SELF");
         assertThat(paths.subList(paths.size() - 3, paths.size()))
             .containsExactly("/application/users", "/application/users/add", "/application/users/remove");
-        assertThat(lastSentTo("/application/users/add")).contains("\"appSlug\":\"lista\"", "\"token\":\"valid-token\"",
+        assertThat(lastSentTo("/application/users/add")).contains("\"appSlug\":\"lista\"", "\"token\":\"" + VALID_TOKEN + "\"",
             "\"email\":\"new@example.com\"", "\"clientAddress\":\"" + BROWSER_ADDRESS + "\"");
     }
 
@@ -391,7 +431,7 @@ class VelodeIdentityTest {
     void should_TellIdentityTheBrowserOfTheRequest_when_ManagingTheSecondFactor() {
         connect();
         MockHttpServletRequest signedIn = new MockHttpServletRequest();
-        signedIn.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"));
+        signedIn.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, VALID_TOKEN));
         signedIn.setRemoteAddr(BROWSER_ADDRESS);
         signedIn.addHeader("User-Agent", USER_AGENT);
         VelodeIdentity.AuthenticatorSetup setup = new VelodeIdentity.AuthenticatorSetup(SETUP_ID, MANUAL_KEY, null, null, null);
@@ -407,7 +447,7 @@ class VelodeIdentityTest {
             "/account/authenticator/resend", "/account/authenticator/confirm", "/account/authenticator/disable",
             "/account/authenticator/disable");
         assertThat(requests).allSatisfy(body -> assertThat(body).contains(
-            "\"appSlug\":\"lista\"", "\"token\":\"valid-token\"", "\"clientAddress\":\"" + BROWSER_ADDRESS + "\"",
+            "\"appSlug\":\"lista\"", "\"token\":\"" + VALID_TOKEN + "\"", "\"clientAddress\":\"" + BROWSER_ADDRESS + "\"",
             "\"userAgent\":\"" + USER_AGENT + "\""));
         assertThat(lastSentTo("/account/authenticator/resend")).contains(
             "\"setupId\":\"" + SETUP_ID + "\"", "\"manualKey\":\"" + MANUAL_KEY + "\"");
@@ -430,7 +470,7 @@ class VelodeIdentityTest {
             MockHttpServletRequest request = new MockHttpServletRequest(step[0], "/velode-identity/account/" + step[1]);
             request.setRemoteAddr(BROWSER_ADDRESS);
             request.addHeader("User-Agent", USER_AGENT);
-            request.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"),
+            request.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, VALID_TOKEN),
                 new Cookie("velode_identity_authenticator_setup", SETUP_ID + "." + MANUAL_KEY));
             if (step[2] != null) {
                 request.setContentType("application/json");
@@ -439,40 +479,39 @@ class VelodeIdentityTest {
 
             assertThat(send(filter, request).getStatus()).as(step[1]).isEqualTo(200);
             assertThat(lastSentTo("/account/" + step[1])).as(step[1]).contains(
-                "\"token\":\"valid-token\"", "\"clientAddress\":\"" + BROWSER_ADDRESS + "\"",
+                "\"token\":\"" + VALID_TOKEN + "\"", "\"clientAddress\":\"" + BROWSER_ADDRESS + "\"",
                 "\"userAgent\":\"" + USER_AGENT + "\"");
         }
         assertThat(paths).hasSize(steps.length);
     }
 
     /**
-     * A sign-out ends the session at Identity at once, and at once here too, whatever is remembered about it. The
-     * answer is not read: an address an earlier Identity names for the browser is not followed and a failure is not
-     * the user's to see.
+     * A sign-out ends the session at Identity at once. The answer is not read: an address an earlier Identity names
+     * for the browser is not followed and a failure is not the user's to see.
      */
     @Test
     void should_EndTheSessionAtIdentityAndReadNothingFromItsAnswer_when_UserSignsOut() {
-        VelodeIdentity remembering = remembering(Duration.ofSeconds(5), new AtomicLong());
+        connect();
         signOutUrl = host() + "/o/" + ORGANIZATION + "/logout/return?ticket=t";
-        assertThat(remembering.verify("valid-token")).isPresent();
+        assertThat(velodeIdentity.verify(VALID_TOKEN)).isPresent();
 
-        remembering.signOut("valid-token");
+        velodeIdentity.signOut(VALID_REFRESH);
 
         assertThat(paths.getLast()).isEqualTo("/session/revoke");
-        assertThat(requests.getLast()).isEqualTo("{\"appSlug\":\"lista\",\"token\":\"valid-token\"}");
+        assertThat(requests.getLast()).isEqualTo("{\"appSlug\":\"lista\",\"token\":\"" + VALID_REFRESH + "\"}");
         assertThat(sessionEnded).isTrue();
-        assertThat(remembering.verify("valid-token")).isEmpty();
+        assertThat(velodeIdentity.verify(VALID_TOKEN)).isEmpty();
 
         // Nothing left to end, or an Identity that fails: the sign-out says nothing about it.
-        remembering.signOut("valid-token");
+        velodeIdentity.signOut(VALID_REFRESH);
         identityBusy = true;
-        remembering.signOut("valid-token");
+        velodeIdentity.signOut(VALID_REFRESH);
         identityBusy = false;
         assertThat(paths.stream().filter("/session/revoke"::equals)).hasSize(3);
 
         int sent = paths.size();
-        remembering.signOut(null);
-        remembering.signOut(" ");
+        velodeIdentity.signOut(null);
+        velodeIdentity.signOut(" ");
         assertThat(paths).hasSize(sent);
     }
 
@@ -490,7 +529,7 @@ class VelodeIdentityTest {
             logout.setContextPath("/lista");
             logout.addHeader("Origin", "https://lista.velode.io");
             logout.addHeader("Sec-Fetch-Site", "same-origin");
-            logout.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"));
+            logout.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, VALID_TOKEN));
 
             MockHttpServletResponse signedOut = send(new VelodeIdentityFilter(
                 velodeIdentity, properties().appOrigin(), "/login", signedOutPage), logout);
@@ -498,8 +537,8 @@ class VelodeIdentityTest {
             assertThat(signedOut.getStatus()).isEqualTo(303);
             assertThat(signedOut.getHeader("Location")).isEqualTo("/lista" + signedOutPage)
                 .doesNotContain("localhost", "ticket");
-            assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
-            assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getPath()).isEqualTo("/lista");
+            assertThat(signedOut.getCookie(VelodeIdentity.ACCESS_COOKIE).getMaxAge()).isZero();
+            assertThat(signedOut.getCookie(VelodeIdentity.ACCESS_COOKIE).getPath()).isEqualTo("/lista");
             assertThat(signedOut.getContentAsString()).isEmpty();
             assertThat(paths.getLast()).isEqualTo("/session/revoke");
             assertThat(sessionEnded).isTrue();
@@ -509,26 +548,20 @@ class VelodeIdentityTest {
     /** A sign-out does not wait for Identity: with Identity out of reach the user still leaves this application. */
     @Test
     void should_SignOutOfTheApplication_when_IdentityIsOutOfReach() throws Exception {
-        VelodeIdentity remembering = remembering(Duration.ofSeconds(5), new AtomicLong());
-        assertThat(remembering.verify("valid-token")).isPresent();
-        assertThat(remembering.verify("valid-token")).isPresent();
-        assertThat(verifications()).isOne();
+        connect();
         outOfReach = true;
-        assertThatThrownBy(() -> remembering.verify("another-token")).isInstanceOf(IdentityUnavailableException.class);
         MockHttpServletRequest logout = new MockHttpServletRequest("POST", "/velode-identity/logout");
         logout.addHeader("Origin", "https://lista.velode.io");
-        logout.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"));
+        logout.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, VALID_TOKEN),
+            new Cookie(VelodeIdentity.REFRESH_COOKIE, VALID_REFRESH));
 
         MockHttpServletResponse signedOut = send(new VelodeIdentityFilter(
-            remembering, properties().appOrigin(), "/login", "/signed-out"), logout);
+            velodeIdentity, properties().appOrigin(), "/login", "/signed-out"), logout);
 
         assertThat(signedOut.getStatus()).isEqualTo(303);
         assertThat(signedOut.getHeader("Location")).isEqualTo("/signed-out");
-        assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
-        // What Identity said about the session is no longer trusted: the next request asks again.
-        outOfReach = false;
-        assertThat(remembering.verify("valid-token")).isPresent();
-        assertThat(verifications()).isEqualTo(2);
+        assertThat(signedOut.getCookie(VelodeIdentity.ACCESS_COOKIE).getMaxAge()).isZero();
+        assertThat(signedOut.getCookie(VelodeIdentity.REFRESH_COOKIE).getMaxAge()).isZero();
     }
 
     @Test
@@ -537,8 +570,8 @@ class VelodeIdentityTest {
 
         assertThat(velodeIdentity.isConnected()).isFalse();
         assertThat(velodeIdentity.loginOptions()).isEmpty();
-        assertThat(velodeIdentity.verify("valid-token")).isEmpty();
-        velodeIdentity.signOut("valid-token");
+        assertThat(velodeIdentity.verify(VALID_TOKEN)).isEmpty();
+        velodeIdentity.signOut(VALID_TOKEN);
         assertThat(pendingKeys).hasSize(1);
         assertThat(paths).containsExactly("/connection");
         assertThat(requests.getFirst()).contains("\"origin\":\"https://lista.velode.io\"",
@@ -548,7 +581,7 @@ class VelodeIdentityTest {
         approve();
         connections.maintain();
 
-        assertThat(velodeIdentity.verify("valid-token")).hasValueSatisfying(user -> {
+        assertThat(velodeIdentity.verify(VALID_TOKEN)).hasValueSatisfying(user -> {
             assertThat(user.userId()).hasToString(USER_ID);
             assertThat(user.email()).isEqualTo("user@velode.io");
         });
@@ -599,8 +632,8 @@ class VelodeIdentityTest {
         assertThat(approvedKey).isNotEqualTo(firstKey);
         assertThat(connections.connected()).map(Connection::key).contains(approvedKey);
 
-        VelodeIdentity replicaIdentity = new VelodeIdentity(properties(), replica, new IdentityClient(properties().url()));
-        assertThat(replicaIdentity.verify("valid-token")).isPresent();
+        VelodeIdentity replicaIdentity = new VelodeIdentity(properties(), replica, new IdentityClient(properties().url()), clock);
+        assertThat(replicaIdentity.verify(VALID_TOKEN)).isPresent();
         assertThat(replica.connected()).map(Connection::key).contains(approvedKey);
     }
 
@@ -618,7 +651,7 @@ class VelodeIdentityTest {
         assertThat(store.load().map(Connection::decode)).map(Connection::nextKey).contains(approvedKey);
         store.beforeCompareAndSet = (expected, updated) -> { };
 
-        assertThat(manager(identity -> identity.verify("valid-token"))).isPresent();
+        assertThat(manager(identity -> identity.verify(VALID_TOKEN))).isPresent();
         assertThat(pendingKeys).isEmpty();
     }
 
@@ -655,9 +688,9 @@ class VelodeIdentityTest {
         assertThat(approvedKey).isNotEqualTo(previousKey);
         assertThat(connections.connected()).map(Connection::key).contains(approvedKey);
         assertThat(replica.connected()).map(Connection::key).contains(approvedKey);
-        assertThat(velodeIdentity.verify("valid-token")).isPresent();
-        assertThat(new VelodeIdentity(properties(), replica, new IdentityClient(properties().url()))
-            .verify("valid-token")).isPresent();
+        assertThat(velodeIdentity.verify(VALID_TOKEN)).isPresent();
+        assertThat(new VelodeIdentity(properties(), replica, new IdentityClient(properties().url()), clock)
+            .verify(VALID_TOKEN)).isPresent();
         assertThat(pendingKeys).isEmpty();
     }
 
@@ -699,7 +732,7 @@ class VelodeIdentityTest {
         assertThat(store.load().map(Connection::decode)).map(Connection::key).contains(approvedKey);
         assertThat(connections.connected()).map(Connection::key).contains(approvedKey);
         assertThat(replica.connected()).map(Connection::key).contains(approvedKey);
-        assertThat(velodeIdentity.verify("valid-token")).isPresent();
+        assertThat(velodeIdentity.verify(VALID_TOKEN)).isPresent();
         assertThat(pendingKeys).isEmpty();
     }
 
@@ -708,7 +741,7 @@ class VelodeIdentityTest {
         connect();
         ConnectionManager replica = manager();
         replica.maintain();
-        VelodeIdentity replicaIdentity = new VelodeIdentity(properties(), replica, new IdentityClient(properties().url()));
+        VelodeIdentity replicaIdentity = new VelodeIdentity(properties(), replica, new IdentityClient(properties().url()), clock);
         approvedKey = null;
         CountDownLatch ready = new CountDownLatch(2);
         CountDownLatch release = new CountDownLatch(1);
@@ -720,8 +753,8 @@ class VelodeIdentityTest {
         };
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
-            Future<?> first = executor.submit(() -> velodeIdentity.verify("valid-token"));
-            Future<?> second = executor.submit(() -> replicaIdentity.verify("valid-token"));
+            Future<?> first = executor.submit(() -> velodeIdentity.verify(VALID_TOKEN));
+            Future<?> second = executor.submit(() -> replicaIdentity.verify(VALID_TOKEN));
             assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
             release.countDown();
             first.get(10, TimeUnit.SECONDS);
@@ -743,8 +776,8 @@ class VelodeIdentityTest {
         approve();
         connections.maintain();
         replica.maintain();
-        assertThat(velodeIdentity.verify("valid-token")).isPresent();
-        assertThat(replicaIdentity.verify("valid-token")).isPresent();
+        assertThat(velodeIdentity.verify(VALID_TOKEN)).isPresent();
+        assertThat(replicaIdentity.verify(VALID_TOKEN)).isPresent();
         assertThat(pendingKeys).isEmpty();
     }
 
@@ -755,7 +788,7 @@ class VelodeIdentityTest {
         String disconnectedKey = approvedKey;
         approvedKey = null;
 
-        assertThat(velodeIdentity.verify("valid-token")).isEmpty();
+        assertThat(velodeIdentity.verify(VALID_TOKEN)).isEmpty();
         assertThat(velodeIdentity.isConnected()).isFalse();
         connections.maintain();
         connections.maintain();
@@ -772,8 +805,8 @@ class VelodeIdentityTest {
         assertThat(pendingKeys).hasSize(1).doesNotContain(disconnectedKey);
         approve();
         restarted.maintain();
-        assertThat(new VelodeIdentity(properties(), restarted, new IdentityClient(properties().url()))
-            .verify("valid-token")).isPresent();
+        assertThat(new VelodeIdentity(properties(), restarted, new IdentityClient(properties().url()), clock)
+            .verify(VALID_TOKEN)).isPresent();
     }
 
     /**
@@ -823,11 +856,13 @@ class VelodeIdentityTest {
         assertThat(totp.flow()).isEqualTo(started.flow());
         LoginStep done = velodeIdentity.submitAuthenticatorCode(totp.flow(), "123456", BROWSER, null);
         assertThat(done.next()).isEqualTo(LoginStep.Next.DONE);
-        assertThat(done.session().token()).isEqualTo("valid-token");
+        assertThat(done.session().accessToken()).isEqualTo(VALID_TOKEN);
         assertThat(done.session().user().userId()).hasToString(USER_ID);
-        assertThat(done.session().expiresAt()).isEqualTo(NOW.plus(Duration.ofDays(1)));
-        assertThat(done.session()).hasToString("IdentitySession[user=" + done.session().user() + "]");
-        assertThat(requests.getLast()).contains("\"token\":\"valid-token\"");
+        assertThat(done.session().accessExpiresAt()).isEqualTo(NOW.plus(Duration.ofMinutes(15)));
+        assertThat(done.session()).hasToString("IdentitySession[user=" + done.session().user()
+            + ", refreshExpiresAt=" + NOW.plus(Duration.ofDays(7)) + "]");
+        // The access token is checked here: Identity is not asked about the session it just issued.
+        assertThat(paths).doesNotContain("/verify");
     }
 
     /**
@@ -855,6 +890,7 @@ class VelodeIdentityTest {
             "\"flowId\":\"" + FLOW_ID + "\"");
         // Asking who a session belongs to, or what the page shows, serves no browser in particular.
         velodeIdentity.loginOptions();
+        velodeIdentity.verify(VALID_TOKEN);
         assertThat(lastSentTo("/verify")).doesNotContain("clientAddress", "userAgent");
         assertThat(lastSentTo("/login-flow/options")).isEqualTo("{\"appSlug\":\"lista\"}");
     }
@@ -935,7 +971,7 @@ class VelodeIdentityTest {
                 .contains("\"clientAddress\":\"" + BROWSER_ADDRESS + "\"").doesNotContain("userAgent");
 
             MockHttpServletRequest signedIn = new MockHttpServletRequest();
-            signedIn.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"));
+            signedIn.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, VALID_TOKEN));
             signedIn.setRemoteAddr(BROWSER_ADDRESS);
             if (none != null) {
                 signedIn.addHeader("User-Agent", none);
@@ -945,7 +981,7 @@ class VelodeIdentityTest {
                 .contains("\"clientAddress\":\"" + BROWSER_ADDRESS + "\"").doesNotContain("userAgent");
         }
         MockHttpServletRequest verboseAccount = new MockHttpServletRequest();
-        verboseAccount.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"));
+        verboseAccount.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, VALID_TOKEN));
         verboseAccount.addHeader("User-Agent", "A".repeat(513));
         assertThat(velodeIdentity.secondFactor(verboseAccount).failed()).isFalse();
         assertThat(requests.getLast()).contains("\"userAgent\":\"" + "A".repeat(512) + "\"").doesNotContain("A".repeat(513));
@@ -976,13 +1012,13 @@ class VelodeIdentityTest {
         MockHttpServletResponse asked = flow(filter, "POST", "totp", "{\"code\":\"654321\"}", flowCookie);
         assertThat(asked.getStatus()).isEqualTo(400);
         assertThat(asked.getContentAsString()).isEqualTo("{\"error\":\"TURNSTILE_REJECTED\"}");
-        assertThat(asked.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(asked.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
         assertThat(lastSentTo("/login-flow/totp")).doesNotContain("turnstileToken");
 
         MockHttpServletResponse solved = flow(filter, "POST", "totp",
             "{\"code\":\"654321\",\"turnstileToken\":\"solved-token\"}", flowCookie);
         assertThat(solved.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
-        assertThat(solved.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
+        assertThat(solved.getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(VALID_TOKEN);
         assertThat(lastSentTo("/login-flow/totp")).contains("\"turnstileToken\":\"solved-token\"");
     }
 
@@ -1040,12 +1076,12 @@ class VelodeIdentityTest {
         MockHttpServletResponse wrong = flow(filter, "POST", "code", "{\"code\":\"00000000\"}", flowCookie);
         assertThat(wrong.getStatus()).isEqualTo(400);
         assertThat(wrong.getContentAsString()).isEqualTo("{\"error\":\"INVALID_CODE\"}");
-        assertThat(wrong.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(wrong.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
 
         MockHttpServletResponse done = flow(filter, "POST", "code", "{\"code\":\"12345678\"}", flowCookie);
         assertThat(done.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
-        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE)).satisfies(session -> {
-            assertThat(session.getValue()).isEqualTo("valid-token");
+        assertThat(done.getCookie(VelodeIdentity.ACCESS_COOKIE)).satisfies(session -> {
+            assertThat(session.getValue()).isEqualTo(VALID_TOKEN);
             assertThat(session.isHttpOnly()).isTrue();
         });
         assertThat(done.getCookie("velode_identity_flow").getMaxAge()).isZero();
@@ -1089,7 +1125,7 @@ class VelodeIdentityTest {
         forgedLogout.addHeader("Origin", "https://evil.example");
         MockHttpServletResponse kept = send(filter, forgedLogout);
         assertThat(kept.getStatus()).isEqualTo(403);
-        assertThat(kept.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(kept.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
 
         MockHttpServletRequest logout = new MockHttpServletRequest("POST", "/velode-identity/logout");
         logout.addHeader("Sec-Fetch-Site", "same-origin");
@@ -1097,7 +1133,7 @@ class VelodeIdentityTest {
         MockHttpServletResponse signedOut = send(filter, logout);
         assertThat(signedOut.getStatus()).isEqualTo(303);
         assertThat(signedOut.getHeader("Location")).isEqualTo("/");
-        assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
+        assertThat(signedOut.getCookie(VelodeIdentity.ACCESS_COOKIE).getMaxAge()).isZero();
         assertThat(signedOut.getHeader("Cache-Control")).isEqualTo("no-store");
     }
 
@@ -1121,7 +1157,7 @@ class VelodeIdentityTest {
         assertThatThrownBy(() -> velodeIdentity.verify("oversized-token"))
             .isInstanceOf(IdentityUnavailableException.class)
             .hasMessage("Velode Identity answered with more than 65536 bytes");
-        assertThat(velodeIdentity.verify("valid-token")).isPresent();
+        assertThat(velodeIdentity.verify(VALID_TOKEN)).isPresent();
     }
 
     /**
@@ -1148,11 +1184,10 @@ class VelodeIdentityTest {
         LoginStep done = velodeIdentity.completeOAuthLogin(
             started.flow(), OAUTH_STATE, "done-code", null, "https://accounts.google.com", BROWSER);
         assertThat(done.next()).isEqualTo(LoginStep.Next.DONE);
-        assertThat(done.session().token()).isEqualTo("valid-token");
-        assertThat(requests.get(requests.size() - 2)).contains("\"state\":\"" + OAUTH_STATE + "\"",
+        assertThat(done.session().accessToken()).isEqualTo(VALID_TOKEN);
+        assertThat(requests.getLast()).contains("\"state\":\"" + OAUTH_STATE + "\"",
             "\"code\":\"done-code\"", "\"iss\":\"https://accounts.google.com\"", "\"clientAddress\":\"" + BROWSER_ADDRESS + "\"")
             .doesNotContain("\"error\"");
-        assertThat(requests.getLast()).contains("\"token\":\"valid-token\"");
 
         LoginStep totp = velodeIdentity.completeOAuthLogin(started.flow(), OAUTH_STATE, "totp-code", null, null, BROWSER);
         assertThat(totp.next()).isEqualTo(LoginStep.Next.TOTP);
@@ -1208,7 +1243,7 @@ class VelodeIdentityTest {
 
         assertThat(signedIn.getStatus()).isEqualTo(303);
         assertThat(signedIn.getHeader("Location")).isEqualTo("/calendar");
-        assertThat(signedIn.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
+        assertThat(signedIn.getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(VALID_TOKEN);
         assertThat(signedIn.getCookie("velode_identity_flow").getMaxAge()).isZero();
 
         MockHttpServletResponse plain = flow(filter, "POST", "oauth-start", "{\"provider\":\"plain\"}", null);
@@ -1266,17 +1301,16 @@ class VelodeIdentityTest {
         assertThat(velodeIdentity.submitSecurityKey(flow, "{}", BROWSER, null).error()).isEqualTo("INVALID_CREDENTIAL");
         LoginStep done = velodeIdentity.submitSecurityKey(flow, CREDENTIAL, BROWSER, null);
         assertThat(done.next()).isEqualTo(LoginStep.Next.DONE);
-        assertThat(done.session().token()).isEqualTo("valid-token");
+        assertThat(done.session().accessToken()).isEqualTo(VALID_TOKEN);
         assertThat(done.session().user().userId()).hasToString(USER_ID);
-        assertThat(done.session().expiresAt()).isEqualTo(NOW.plus(Duration.ofDays(1)));
+        assertThat(done.session().accessExpiresAt()).isEqualTo(NOW.plus(Duration.ofMinutes(15)));
         assertThat(done.flow()).isNull();
         assertThat(done.methods()).isEmpty();
         assertThat(done.options()).isNull();
         // No Turnstile token is sent while the page has none.
         assertThat(sentTo("/login-flow/security-key")).isEqualTo(Map.of("appSlug", "lista", "credential", CREDENTIAL,
             "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT, "flowId", FLOW_ID, "flowSecret", FLOW_SECRET));
-        assertThat(paths.getLast()).isEqualTo("/verify");
-        assertThat(requests.getLast()).contains("\"token\":\"valid-token\"");
+        assertThat(paths).doesNotContain("/verify");
 
         LoginStep disowned = velodeIdentity.submitSecurityKey(flow, DISOWNED_CREDENTIAL, BROWSER, null);
         assertThat(disowned.error()).isEqualTo(LoginStep.LOGIN_FAILED);
@@ -1314,13 +1348,13 @@ class VelodeIdentityTest {
         MockHttpServletResponse asked = flow(filter, "POST", "security-key", "{" + guarded + "}", flowCookie);
         assertThat(asked.getStatus()).isEqualTo(400);
         assertThat(asked.getContentAsString()).isEqualTo("{\"error\":\"TURNSTILE_REJECTED\"}");
-        assertThat(asked.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(asked.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
         assertThat(sentTo("/login-flow/security-key")).doesNotContainKey("turnstileToken");
 
         MockHttpServletResponse solved = flow(filter, "POST", "security-key",
             "{" + guarded + ",\"turnstileToken\":\"solved-token\"}", flowCookie);
         assertThat(solved.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
-        assertThat(solved.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
+        assertThat(solved.getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(VALID_TOKEN);
         assertThat(sentTo("/login-flow/security-key")).containsEntry("turnstileToken", "solved-token");
 
         Cookie passkeyFlow = flow(filter, "POST", "passkey-options", "{}", null).getCookie("velode_identity_flow");
@@ -1446,15 +1480,14 @@ class VelodeIdentityTest {
         assertThat(velodeIdentity.submitPasskey(started.flow(), "{}", BROWSER).error()).isEqualTo("INVALID_CREDENTIAL");
         LoginStep done = velodeIdentity.submitPasskey(started.flow(), CREDENTIAL, BROWSER);
         assertThat(done.next()).isEqualTo(LoginStep.Next.DONE);
-        assertThat(done.session().token()).isEqualTo("valid-token");
+        assertThat(done.session().accessToken()).isEqualTo(VALID_TOKEN);
         assertThat(done.session().user().userId()).hasToString(USER_ID);
         assertThat(done.flow()).isNull();
         assertThat(done.methods()).isEmpty();
         assertThat(done.options()).isNull();
         assertThat(sentTo("/login-flow/passkey")).isEqualTo(Map.of("appSlug", "lista", "credential", CREDENTIAL,
             "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT, "flowId", FLOW_ID, "flowSecret", FLOW_SECRET));
-        assertThat(paths.getLast()).isEqualTo("/verify");
-        assertThat(requests.getLast()).contains("\"token\":\"valid-token\"");
+        assertThat(paths).doesNotContain("/verify");
 
         LoginStep disowned = velodeIdentity.submitPasskey(flow, DISOWNED_CREDENTIAL, BROWSER);
         assertThat(disowned.error()).isEqualTo(LoginStep.LOGIN_FAILED);
@@ -1639,7 +1672,7 @@ class VelodeIdentityTest {
         MockHttpServletResponse asked = flow(filter, "POST", "code", "{\"code\":\"66666666\"}", flowCookie);
         assertThat(asked.getStatus()).isEqualTo(200);
         assertThat(asked.getContentAsString()).isEqualTo("{\"next\":\"SECURITY_KEY\",\"methods\":[\"TOTP\",\"SECURITY_KEY\"]}");
-        assertThat(asked.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(asked.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
         assertThat(asked.getCookie("velode_identity_flow").getValue()).isEqualTo(FLOW_ID + "." + FLOW_SECRET);
 
         MockHttpServletResponse offered = flow(filter, "POST", "security-key-options", "{}", flowCookie);
@@ -1658,8 +1691,8 @@ class VelodeIdentityTest {
         MockHttpServletResponse done = flow(filter, "POST", "security-key",
             "{\"credential\":" + quoted(CREDENTIAL) + "}", flowCookie);
         assertThat(done.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
-        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE)).satisfies(session -> {
-            assertThat(session.getValue()).isEqualTo("valid-token");
+        assertThat(done.getCookie(VelodeIdentity.ACCESS_COOKIE)).satisfies(session -> {
+            assertThat(session.getValue()).isEqualTo(VALID_TOKEN);
             assertThat(session.isHttpOnly()).isTrue();
         });
         assertThat(done.getCookie("velode_identity_flow").getMaxAge()).isZero();
@@ -1670,7 +1703,7 @@ class VelodeIdentityTest {
             "{\"credential\":" + quoted(DISOWNED_CREDENTIAL) + "}", flowCookie);
         assertThat(disowned.getStatus()).isEqualTo(503);
         assertThat(disowned.getContentAsString()).isEqualTo("{\"error\":\"LOGIN_FAILED\"}");
-        assertThat(disowned.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(disowned.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
     }
 
     /** The page goes through the connector alone for a passkey too: options, the start, the answer and the cookies. */
@@ -1691,7 +1724,7 @@ class VelodeIdentityTest {
         assertThat(started.getStatus()).isEqualTo(200);
         assertThat(started.getContentAsString())
             .isEqualTo("{\"next\":\"PASSKEY\",\"options\":" + quoted(KEY_OPTIONS) + "}");
-        assertThat(started.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(started.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
         Cookie flowCookie = started.getCookie("velode_identity_flow");
         assertThat(flowCookie.getValue()).isEqualTo(FLOW_ID + "." + FLOW_SECRET);
         assertThat(flowCookie.isHttpOnly()).isTrue();
@@ -1710,7 +1743,7 @@ class VelodeIdentityTest {
         MockHttpServletResponse done = flow(filter, "POST", "passkey",
             "{\"credential\":" + quoted(CREDENTIAL) + "}", flowCookie);
         assertThat(done.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
-        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
+        assertThat(done.getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(VALID_TOKEN);
         assertThat(done.getCookie("velode_identity_flow").getMaxAge()).isZero();
         assertThat(sentTo("/login-flow/passkey")).isEqualTo(Map.of("appSlug", "lista", "credential", CREDENTIAL,
             "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT, "flowId", FLOW_ID, "flowSecret", FLOW_SECRET));
@@ -1741,7 +1774,7 @@ class VelodeIdentityTest {
         assertThat(asked.getStatus()).isEqualTo(303);
         assertThat(asked.getHeader("Location"))
             .isEqualTo("/login?step=security-key&methods=TOTP,SECURITY_KEY&returnTo=%2Fcalendar");
-        assertThat(asked.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(asked.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
         Cookie kept = asked.getCookie("velode_identity_flow");
         assertThat(kept.getValue()).isEqualTo(started.getValue());
         assertThat(kept.getMaxAge()).isEqualTo(1200);
@@ -1750,7 +1783,7 @@ class VelodeIdentityTest {
         MockHttpServletResponse done = flow(filter, "POST", "security-key",
             "{\"credential\":" + quoted(CREDENTIAL) + "}", kept);
         assertThat(done.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
-        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
+        assertThat(done.getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(VALID_TOKEN);
         assertThat(done.getCookie("velode_identity_flow").getMaxAge()).isZero();
 
         // An account with one second factor has no choice to tell the page about.
@@ -1830,8 +1863,8 @@ class VelodeIdentityTest {
     @Test
     void should_ManageTheSignedInUsersSecurityKeysThroughIdentity() {
         connect();
-        MockHttpServletRequest signedIn = signedIn("valid-token");
-        Map<String, Object> session = Map.of("appSlug", "lista", "token", "valid-token",
+        MockHttpServletRequest signedIn = signedIn(VALID_TOKEN);
+        Map<String, Object> session = Map.of("appSlug", "lista", "token", VALID_TOKEN,
             "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT);
 
         SecurityKeysStep listed = velodeIdentity.securityKeys(signedIn);
@@ -1884,8 +1917,8 @@ class VelodeIdentityTest {
     void should_TellWhichKeysSignOnThisApplicationsPages() throws Exception {
         connect();
 
-        List<SecurityKey> keys = velodeIdentity.securityKeys(signedIn("valid-token")).keys();
-        String page = send(filter(), keysRequest("GET", "security-keys", null, "valid-token")).getContentAsString();
+        List<SecurityKey> keys = velodeIdentity.securityKeys(signedIn(VALID_TOKEN)).keys();
+        String page = send(filter(), keysRequest("GET", "security-keys", null, VALID_TOKEN)).getContentAsString();
 
         SoftAssertions.assertSoftly(softly -> {
             softly.assertThat(keys).extracting(SecurityKey::name, SecurityKey::usable)
@@ -1903,9 +1936,9 @@ class VelodeIdentityTest {
     void should_AskIdentityNothingAboutSecurityKeys_when_TheRequestCarriesNoSession() throws Exception {
         connect();
         MockHttpServletRequest blank = new MockHttpServletRequest();
-        blank.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, " "));
+        blank.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, " "));
         MockHttpServletRequest another = new MockHttpServletRequest();
-        another.setCookies(new Cookie("velode_identity_flow", "valid-token"), new Cookie("session", "valid-token"));
+        another.setCookies(new Cookie("velode_identity_flow", VALID_TOKEN), new Cookie("session", VALID_TOKEN));
 
         for (MockHttpServletRequest request : List.of(new MockHttpServletRequest(), blank, another)) {
             assertThat(everyKeysStep(velodeIdentity, request)).hasSize(4).allSatisfy(step -> assertThat(step)
@@ -1928,11 +1961,11 @@ class VelodeIdentityTest {
         requests.clear();
         paths.clear();
 
-        assertThat(everyKeysStep(velodeIdentity, signedIn("valid-token"))).hasSize(4).allSatisfy(step -> assertThat(step)
+        assertThat(everyKeysStep(velodeIdentity, signedIn(VALID_TOKEN))).hasSize(4).allSatisfy(step -> assertThat(step)
             .isEqualTo(new SecurityKeysStep(false, List.of(), null, LoginStep.NOT_CONNECTED)));
         VelodeIdentityFilter filter = filter();
         for (String[] step : keysSteps()) {
-            MockHttpServletResponse refused = send(filter, keysRequest(step[0], step[1], step[2], "valid-token"));
+            MockHttpServletResponse refused = send(filter, keysRequest(step[0], step[1], step[2], VALID_TOKEN));
 
             assertThat(refused.getStatus()).as(step[1]).isEqualTo(503);
             assertThat(refused.getContentAsString()).as(step[1]).isEqualTo("{\"error\":\"NOT_CONNECTED\"}");
@@ -1964,13 +1997,13 @@ class VelodeIdentityTest {
         keysRefusal = new String[] {String.valueOf(status),
             "{\"status\":" + status + ",\"error\":\"" + error + "\",\"message\":\"Refused\"}"};
 
-        assertThat(everyKeysStep(velodeIdentity, signedIn("valid-token"))).hasSize(4).allSatisfy(step -> {
+        assertThat(everyKeysStep(velodeIdentity, signedIn(VALID_TOKEN))).hasSize(4).allSatisfy(step -> {
             assertThat(step.failed()).isTrue();
             assertThat(step).isEqualTo(new SecurityKeysStep(false, List.of(), null, error));
         });
         VelodeIdentityFilter filter = filter();
         for (String[] step : keysSteps()) {
-            MockHttpServletResponse refused = send(filter, keysRequest(step[0], step[1], step[2], "valid-token"));
+            MockHttpServletResponse refused = send(filter, keysRequest(step[0], step[1], step[2], VALID_TOKEN));
 
             assertThat(refused.getStatus()).as(step[1]).isEqualTo(status);
             assertThat(refused.getContentAsString()).as(step[1]).isEqualTo("{\"error\":\"" + error + "\"}");
@@ -1995,11 +2028,11 @@ class VelodeIdentityTest {
         connect();
         keysRefusal = new String[] {String.valueOf(status), body == null ? "" : body};
 
-        assertThat(everyKeysStep(velodeIdentity, signedIn("valid-token"))).hasSize(4).allSatisfy(step -> assertThat(step)
+        assertThat(everyKeysStep(velodeIdentity, signedIn(VALID_TOKEN))).hasSize(4).allSatisfy(step -> assertThat(step)
             .isEqualTo(new SecurityKeysStep(false, List.of(), null, VelodeIdentity.AccountStep.ACCOUNT_FAILED)));
         VelodeIdentityFilter filter = filter();
         for (String[] step : keysSteps()) {
-            MockHttpServletResponse failed = send(filter, keysRequest(step[0], step[1], step[2], "valid-token"));
+            MockHttpServletResponse failed = send(filter, keysRequest(step[0], step[1], step[2], VALID_TOKEN));
 
             assertThat(failed.getStatus()).as(step[1]).isEqualTo(503);
             assertThat(failed.getContentAsString()).as(step[1]).isEqualTo("{\"error\":\"ACCOUNT_FAILED\"}");
@@ -2033,13 +2066,13 @@ class VelodeIdentityTest {
     void should_FailTheStep_when_AKeyHasNoUsableIdOrCreationTime(String key) throws Exception {
         connect();
         keysAnswer = keys(OFFICE_KEY, key.replace("ID", NEW_KEY_ID), OLD_KEY);
-        MockHttpServletRequest signedIn = signedIn("valid-token");
+        MockHttpServletRequest signedIn = signedIn(VALID_TOKEN);
         SecurityKeysStep failed = new SecurityKeysStep(false, List.of(), null, VelodeIdentity.AccountStep.ACCOUNT_FAILED);
 
         assertThat(velodeIdentity.securityKeys(signedIn)).isEqualTo(failed);
         assertThat(velodeIdentity.registerSecurityKey(signedIn, "Desk key", NEW_CREDENTIAL)).isEqualTo(failed);
         assertThat(velodeIdentity.removeSecurityKey(signedIn, UUID.fromString(KEY_ID))).isEqualTo(failed);
-        MockHttpServletResponse page = send(filter(), keysRequest("GET", "security-keys", null, "valid-token"));
+        MockHttpServletResponse page = send(filter(), keysRequest("GET", "security-keys", null, VALID_TOKEN));
         assertThat(page.getStatus()).isEqualTo(503);
         assertThat(page.getContentAsString()).isEqualTo("{\"error\":\"ACCOUNT_FAILED\"}");
     }
@@ -2058,8 +2091,8 @@ class VelodeIdentityTest {
             "{\"id\":\"" + NEW_KEY_ID + "\",\"name\":\"Used\",\"createdAt\":\"2026-09-03T08:00:00Z\","
                 + "\"lastUsedAt\":\"2026-10-11T17:30:05.250Z\",\"usable\":false}");
 
-        SecurityKeysStep listed = velodeIdentity.securityKeys(signedIn("valid-token"));
-        MockHttpServletResponse page = send(filter(), keysRequest("GET", "security-keys", null, "valid-token"));
+        SecurityKeysStep listed = velodeIdentity.securityKeys(signedIn(VALID_TOKEN));
+        MockHttpServletResponse page = send(filter(), keysRequest("GET", "security-keys", null, VALID_TOKEN));
 
         assertThat(listed.failed()).isFalse();
         assertThat(listed.keys()).extracting(SecurityKey::name, SecurityKey::lastUsedAt).containsExactly(
@@ -2097,8 +2130,8 @@ class VelodeIdentityTest {
         connect();
         keysAnswer = answer;
 
-        SecurityKeysStep listed = velodeIdentity.securityKeys(signedIn("valid-token"));
-        MockHttpServletResponse page = send(filter(), keysRequest("GET", "security-keys", null, "valid-token"));
+        SecurityKeysStep listed = velodeIdentity.securityKeys(signedIn(VALID_TOKEN));
+        MockHttpServletResponse page = send(filter(), keysRequest("GET", "security-keys", null, VALID_TOKEN));
 
         assertThat(listed).isEqualTo(new SecurityKeysStep(available, List.of(), null, null));
         assertThat(listed.failed()).isFalse();
@@ -2112,7 +2145,7 @@ class VelodeIdentityTest {
         connect();
         keysAnswer = "{\"available\":true,\"keys\":[\"text\",7,null,true,[" + OFFICE_KEY + "]," + OLD_KEY + "]}";
 
-        SecurityKeysStep listed = velodeIdentity.securityKeys(signedIn("valid-token"));
+        SecurityKeysStep listed = velodeIdentity.securityKeys(signedIn(VALID_TOKEN));
 
         assertThat(listed.failed()).isFalse();
         assertThat(listed.keys()).extracting(SecurityKey::id).containsExactly(UUID.fromString(OTHER_KEY_ID));
@@ -2179,9 +2212,9 @@ class VelodeIdentityTest {
         connect();
         registrationOptionsAnswer = answer;
 
-        SecurityKeysStep offered = velodeIdentity.securityKeyRegistrationOptions(signedIn("valid-token"));
+        SecurityKeysStep offered = velodeIdentity.securityKeyRegistrationOptions(signedIn(VALID_TOKEN));
         MockHttpServletResponse page = send(filter(),
-            keysRequest("POST", "security-keys/registration-options", "{}", "valid-token"));
+            keysRequest("POST", "security-keys/registration-options", "{}", VALID_TOKEN));
 
         assertThat(offered).isEqualTo(new SecurityKeysStep(false, List.of(), null, VelodeIdentity.AccountStep.ACCOUNT_FAILED));
         assertThat(offered.failed()).isTrue();
@@ -2195,9 +2228,9 @@ class VelodeIdentityTest {
         connect();
         registrationOptionsAnswer = "{\"options\":{\"challenge\":\"Y2hhbGxlbmdl\",\"rp\":{\"id\":\"velode.io\"}}}";
 
-        SecurityKeysStep offered = velodeIdentity.securityKeyRegistrationOptions(signedIn("valid-token"));
+        SecurityKeysStep offered = velodeIdentity.securityKeyRegistrationOptions(signedIn(VALID_TOKEN));
         MockHttpServletResponse page = send(filter(),
-            keysRequest("POST", "security-keys/registration-options", "{}", "valid-token"));
+            keysRequest("POST", "security-keys/registration-options", "{}", VALID_TOKEN));
 
         assertThat(offered).isEqualTo(new SecurityKeysStep(false, List.of(), null, VelodeIdentity.AccountStep.ACCOUNT_FAILED));
         assertThat(page.getStatus()).isEqualTo(503);
@@ -2222,7 +2255,7 @@ class VelodeIdentityTest {
     })
     void should_PassAKeysNameTheOptionsAndTheNewCredentialThroughUnchanged(String text) throws Exception {
         connect();
-        MockHttpServletRequest signedIn = signedIn("valid-token");
+        MockHttpServletRequest signedIn = signedIn(VALID_TOKEN);
         keysAnswer = keys(newKey(text), OLD_KEY);
         registrationOptionsAnswer = "{\"options\":" + quoted(text) + "}";
 
@@ -2235,23 +2268,23 @@ class VelodeIdentityTest {
         paths.clear();
 
         VelodeIdentityFilter filter = filter();
-        MockHttpServletResponse listed = send(filter, keysRequest("GET", "security-keys", null, "valid-token"));
+        MockHttpServletResponse listed = send(filter, keysRequest("GET", "security-keys", null, VALID_TOKEN));
         assertThat(listed.getStatus()).isEqualTo(200);
         assertThat(names(listed)).containsExactly(text, "Old laptop");
         MockHttpServletResponse offered = send(filter,
-            keysRequest("POST", "security-keys/registration-options", "{}", "valid-token"));
+            keysRequest("POST", "security-keys/registration-options", "{}", VALID_TOKEN));
         assertThat(offered.getStatus()).isEqualTo(200);
         assertThat(answer(offered)).containsOnlyKeys("options").containsEntry("options", text);
 
         keysAnswer = null;
         MockHttpServletResponse added = send(filter, keysRequest("POST", "security-keys/register",
-            "{\"name\":" + quoted(text) + ",\"credential\":" + quoted(NEW_CREDENTIAL) + "}", "valid-token"));
+            "{\"name\":" + quoted(text) + ",\"credential\":" + quoted(NEW_CREDENTIAL) + "}", VALID_TOKEN));
         assertThat(added.getStatus()).isEqualTo(200);
         assertThat(sentTo("/account/security-keys/register")).containsEntry("name", text)
             .containsEntry("credential", NEW_CREDENTIAL);
         assertThat(names(added)).containsExactly("Office key", "Old laptop", text);
         MockHttpServletResponse refused = send(filter, keysRequest("POST", "security-keys/register",
-            "{\"name\":\"Desk key\",\"credential\":" + quoted(text) + "}", "valid-token"));
+            "{\"name\":\"Desk key\",\"credential\":" + quoted(text) + "}", VALID_TOKEN));
         assertThat(refused.getContentAsString()).isEqualTo("{\"error\":\"INVALID_CREDENTIAL\"}");
         assertThat(sentTo("/account/security-keys/register")).containsEntry("credential", text);
         for (MockHttpServletResponse written : List.of(listed, offered, added)) {
@@ -2264,8 +2297,8 @@ class VelodeIdentityTest {
     @Test
     void should_SendNoKeyNameOrCredential_when_TheApplicationGivesNone() {
         connect();
-        MockHttpServletRequest signedIn = signedIn("valid-token");
-        Map<String, Object> session = Map.of("appSlug", "lista", "token", "valid-token",
+        MockHttpServletRequest signedIn = signedIn(VALID_TOKEN);
+        Map<String, Object> session = Map.of("appSlug", "lista", "token", VALID_TOKEN,
             "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT);
 
         assertThat(velodeIdentity.removeSecurityKey(signedIn, null).error()).isEqualTo("KEY_NOT_FOUND");
@@ -2281,10 +2314,10 @@ class VelodeIdentityTest {
         // A browser that names no user agent is described by its address alone.
         MockHttpServletRequest quiet = new MockHttpServletRequest();
         quiet.setRemoteAddr(BROWSER_ADDRESS);
-        quiet.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"));
+        quiet.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, VALID_TOKEN));
         assertThat(velodeIdentity.securityKeys(quiet).failed()).isFalse();
         assertThat(sentTo("/account/security-keys")).isEqualTo(
-            Map.of("appSlug", "lista", "token", "valid-token", "clientAddress", BROWSER_ADDRESS));
+            Map.of("appSlug", "lista", "token", VALID_TOKEN, "clientAddress", BROWSER_ADDRESS));
     }
 
     /** Identity out of reach is not a refusal: the application is told so, and the page that it may try again. */
@@ -2292,7 +2325,7 @@ class VelodeIdentityTest {
     void should_SayIdentityIsUnavailable_when_ItCannotBeReachedForTheSecurityKeys() throws Exception {
         connect();
         outOfReach = true;
-        MockHttpServletRequest signedIn = signedIn("valid-token");
+        MockHttpServletRequest signedIn = signedIn(VALID_TOKEN);
 
         assertThatThrownBy(() -> velodeIdentity.securityKeys(signedIn)).isInstanceOf(IdentityUnavailableException.class);
         assertThatThrownBy(() -> velodeIdentity.securityKeyRegistrationOptions(signedIn))
@@ -2303,7 +2336,7 @@ class VelodeIdentityTest {
             .isInstanceOf(IdentityUnavailableException.class);
         VelodeIdentityFilter filter = filter();
         for (String[] step : keysSteps()) {
-            MockHttpServletResponse unavailable = send(filter, keysRequest(step[0], step[1], step[2], "valid-token"));
+            MockHttpServletResponse unavailable = send(filter, keysRequest(step[0], step[1], step[2], VALID_TOKEN));
 
             assertThat(unavailable.getStatus()).as(step[1]).isEqualTo(503);
             assertThat(unavailable.getContentAsString()).as(step[1]).isEqualTo("{\"error\":\"IDENTITY_UNAVAILABLE\"}");
@@ -2320,10 +2353,10 @@ class VelodeIdentityTest {
     void should_ManageSecurityKeysThroughTheConnectorsSteps_when_TheSettingsPageAsks() throws Exception {
         connect();
         VelodeIdentityFilter filter = filter();
-        Map<String, Object> session = Map.of("appSlug", "lista", "token", "valid-token",
+        Map<String, Object> session = Map.of("appSlug", "lista", "token", VALID_TOKEN,
             "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT);
 
-        MockHttpServletResponse listed = send(filter, keysRequest("GET", "security-keys", null, "valid-token"));
+        MockHttpServletResponse listed = send(filter, keysRequest("GET", "security-keys", null, VALID_TOKEN));
 
         assertThat(listed.getStatus()).isEqualTo(200);
         assertThat(listed.getHeader("Cache-Control")).isEqualTo("no-store");
@@ -2340,7 +2373,7 @@ class VelodeIdentityTest {
         assertThat(sentTo("/account/security-keys")).isEqualTo(session);
 
         MockHttpServletResponse offered = send(filter,
-            keysRequest("POST", "security-keys/registration-options", "{}", "valid-token"));
+            keysRequest("POST", "security-keys/registration-options", "{}", VALID_TOKEN));
 
         assertThat(offered.getStatus()).isEqualTo(200);
         assertThat(offered.getContentAsString()).isEqualTo("{\"options\":" + quoted(REGISTRATION_OPTIONS) + "}");
@@ -2348,7 +2381,7 @@ class VelodeIdentityTest {
 
         MockHttpServletResponse added = send(filter, keysRequest("POST", "security-keys/register",
             "{\"name\":\"Desk key\",\"credential\":" + quoted(NEW_CREDENTIAL) + ",\"keyId\":\"" + KEY_ID + "\"}",
-            "valid-token"));
+            VALID_TOKEN));
 
         assertThat(added.getStatus()).isEqualTo(200);
         assertThat(answer(added)).containsOnlyKeys("available", "keys").containsEntry("available", true);
@@ -2359,7 +2392,7 @@ class VelodeIdentityTest {
             .isEqualTo(with(session, "name", "Desk key", "credential", NEW_CREDENTIAL));
 
         MockHttpServletResponse removed = send(filter, keysRequest("POST", "security-keys/remove",
-            "{\"keyId\":\"" + KEY_ID + "\",\"name\":\"Office key\"}", "valid-token"));
+            "{\"keyId\":\"" + KEY_ID + "\",\"name\":\"Office key\"}", VALID_TOKEN));
 
         assertThat(removed.getStatus()).isEqualTo(200);
         assertThat(removed.getContentAsString()).isEqualTo("{\"available\":true,\"keys\":[{\"id\":\"" + OTHER_KEY_ID
@@ -2369,14 +2402,14 @@ class VelodeIdentityTest {
         // What names no key is sent as no key, and Identity refuses it.
         for (String body : List.of("{}", "{\"keyId\":\"not-a-uuid\"}", "{\"keyId\":\"\"}", "{\"keyId\":7}",
             "{\"keyId\":[\"" + KEY_ID + "\"]}", "{\"keyId\":\"" + KEY_ID + "0\"}")) {
-            MockHttpServletResponse unknown = send(filter, keysRequest("POST", "security-keys/remove", body, "valid-token"));
+            MockHttpServletResponse unknown = send(filter, keysRequest("POST", "security-keys/remove", body, VALID_TOKEN));
 
             assertThat(unknown.getStatus()).as(body).isEqualTo(404);
             assertThat(unknown.getContentAsString()).as(body).isEqualTo("{\"error\":\"KEY_NOT_FOUND\"}");
             assertThat(sentTo("/account/security-keys/remove")).as(body).isEqualTo(session);
         }
         MockHttpServletResponse wrong = send(filter, keysRequest("POST", "security-keys/register",
-            "{\"name\":\"Desk key\",\"credential\":\"{}\"}", "valid-token"));
+            "{\"name\":\"Desk key\",\"credential\":\"{}\"}", VALID_TOKEN));
         assertThat(wrong.getStatus()).isEqualTo(400);
         assertThat(wrong.getContentAsString()).isEqualTo("{\"error\":\"INVALID_CREDENTIAL\"}");
 
@@ -2433,9 +2466,9 @@ class VelodeIdentityTest {
 
         assertThat(signedIn.getStatus()).isEqualTo(303);
         assertThat(signedIn.getHeader("Location")).isEqualTo("/calendar");
-        assertThat(signedIn.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
+        assertThat(signedIn.getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(VALID_TOKEN);
         assertThat(signedIn.getCookie("velode_identity_flow").getMaxAge()).isZero();
-        assertThat(paths).containsExactly("/login-flow/oauth-callback", "/verify");
+        assertThat(paths).containsExactly("/login-flow/oauth-callback");
         assertThat(sentTo("/login-flow/oauth-callback")).isEqualTo(Map.of("appSlug", "lista", "state", OAUTH_STATE,
             "code", "done-code", "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT, "flowId", FLOW_ID,
             "flowSecret", FLOW_SECRET));
@@ -2450,24 +2483,24 @@ class VelodeIdentityTest {
         connect();
         VelodeIdentity sharing = sharing();
 
-        Optional<SharedSignIn> shared = sharing.shareSignIn(session("valid-token"), BROWSER);
+        Optional<SharedSignIn> shared = sharing.shareSignIn(session(VALID_TOKEN), BROWSER);
 
         assertThat(shared).contains(new SharedSignIn(SSO_TOKEN, sharedUntil));
         assertThat(paths).containsExactly("/login-flow/sso-start");
-        assertThat(sentTo("/login-flow/sso-start")).isEqualTo(Map.of("appSlug", "lista", "token", "valid-token",
+        assertThat(sentTo("/login-flow/sso-start")).isEqualTo(Map.of("appSlug", "lista", "token", VALID_TOKEN,
             "ssoDomain", SSO_DOMAIN, "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT));
         // The token enters every application under the domain, so it stays out of anything that prints it.
         assertThat(shared.get().toString()).doesNotContain(SSO_TOKEN).contains(sharedUntil.toString());
         assertThat(shared.get().token()).isEqualTo(SSO_TOKEN);
 
-        sharing.shareSignIn(session("valid-token"), new Browser(BROWSER_ADDRESS, null));
-        assertThat(sentTo("/login-flow/sso-start")).isEqualTo(Map.of("appSlug", "lista", "token", "valid-token",
+        sharing.shareSignIn(session(VALID_TOKEN), new Browser(BROWSER_ADDRESS, null));
+        assertThat(sentTo("/login-flow/sso-start")).isEqualTo(Map.of("appSlug", "lista", "token", VALID_TOKEN,
             "ssoDomain", SSO_DOMAIN, "clientAddress", BROWSER_ADDRESS));
 
         // The name of the domain is sent as the settings spell it once read: trimmed and in lower case.
         VelodeIdentity spelled = new VelodeIdentity(sharingProperties(" Velode.IO "), connections,
-            new IdentityClient(properties().url()));
-        assertThat(spelled.shareSignIn(session("valid-token"), BROWSER)).isPresent();
+            new IdentityClient(properties().url()), clock);
+        assertThat(spelled.shareSignIn(session(VALID_TOKEN), BROWSER)).isPresent();
         assertThat(sentTo("/login-flow/sso-start")).containsEntry("ssoDomain", "velode.io");
     }
 
@@ -2476,7 +2509,7 @@ class VelodeIdentityTest {
     void should_ShareNoSignInAndAskIdentityNothing_when_NoDomainIsConfigured() {
         connect();
 
-        assertThat(velodeIdentity.shareSignIn(session("valid-token"), BROWSER)).isEmpty();
+        assertThat(velodeIdentity.shareSignIn(session(VALID_TOKEN), BROWSER)).isEmpty();
         assertThat(velodeIdentity.signInWithSharedSignIn(SSO_TOKEN, BROWSER))
             .isEqualTo(new LoginStep(null, null, null, LoginStep.INVALID_SSO_SESSION));
         // With a domain there is still no sign-in to share without a session.
@@ -2493,7 +2526,7 @@ class VelodeIdentityTest {
         paths.clear();
         VelodeIdentity sharing = sharing();
 
-        assertThat(sharing.shareSignIn(session("valid-token"), BROWSER)).isEmpty();
+        assertThat(sharing.shareSignIn(session(VALID_TOKEN), BROWSER)).isEmpty();
         assertThat(sharing.signInWithSharedSignIn(SSO_TOKEN, BROWSER))
             .isEqualTo(new LoginStep(null, null, null, LoginStep.NOT_CONNECTED));
         assertThat(paths).doesNotContain("/login-flow/sso-start", "/login-flow/sso");
@@ -2512,15 +2545,15 @@ class VelodeIdentityTest {
         assertThat(sentTo("/login-flow/sso-start")).containsEntry("token", "other-token");
 
         ssoSteps = false;
-        assertThat(sharing.shareSignIn(session("valid-token"), BROWSER)).isEmpty();
+        assertThat(sharing.shareSignIn(session(VALID_TOKEN), BROWSER)).isEmpty();
         ssoSteps = true;
         identityBusy = true;
-        assertThat(sharing.shareSignIn(session("valid-token"), BROWSER)).isEmpty();
+        assertThat(sharing.shareSignIn(session(VALID_TOKEN), BROWSER)).isEmpty();
         identityBusy = false;
         assertThat(paths).containsExactly("/login-flow/sso-start", "/login-flow/sso-start", "/login-flow/sso-start");
 
         outOfReach = true;
-        assertThatThrownBy(() -> sharing.shareSignIn(session("valid-token"), BROWSER))
+        assertThatThrownBy(() -> sharing.shareSignIn(session(VALID_TOKEN), BROWSER))
             .isInstanceOf(IdentityUnavailableException.class);
     }
 
@@ -2557,7 +2590,7 @@ class VelodeIdentityTest {
         sharedSignInAnswer = answer.replace("TOKEN", SSO_TOKEN).replace("LONG", "T".repeat(257))
             .replace("UNTIL", sharedUntil.toString());
 
-        assertThat(sharing().shareSignIn(session("valid-token"), BROWSER)).isEmpty();
+        assertThat(sharing().shareSignIn(session(VALID_TOKEN), BROWSER)).isEmpty();
         assertThat(paths).containsExactly("/login-flow/sso-start");
 
         // The sign-in on the page is done all the same, with no cookie of the domain.
@@ -2566,7 +2599,7 @@ class VelodeIdentityTest {
             .getCookie("velode_identity_flow");
         MockHttpServletResponse done = flow(filter, "POST", "code", "{\"code\":\"12345678\"}", flowCookie);
         assertThat(done.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
-        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
+        assertThat(done.getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(VALID_TOKEN);
         assertThat(done.getCookie(SSO_COOKIE)).isNull();
         assertThat(paths.getLast()).isEqualTo("/login-flow/sso-start");
     }
@@ -2577,7 +2610,7 @@ class VelodeIdentityTest {
         connect();
         sharedSignInAnswer = "{\"ssoToken\":null,\"expiresAt\":\"" + sharedUntil + "\"}";
 
-        Optional<SharedSignIn> shared = sharing().shareSignIn(session("valid-token"), BROWSER);
+        Optional<SharedSignIn> shared = sharing().shareSignIn(session(VALID_TOKEN), BROWSER);
         VelodeIdentityFilter filter = sharingFilter();
         Cookie flowCookie = flow(filter, "POST", "start", "{\"email\":\"user@velode.io\"}", null)
             .getCookie("velode_identity_flow");
@@ -2587,7 +2620,7 @@ class VelodeIdentityTest {
             softly.assertThat(shared.map(SharedSignIn::token)).isEmpty();
             softly.assertThat(done.getCookie(SSO_COOKIE)).isNull();
         });
-        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
+        assertThat(done.getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(VALID_TOKEN);
     }
 
     /** Identity's tokens are base64url text of 43 to 256 characters; any of them is a shared sign-in. */
@@ -2599,7 +2632,7 @@ class VelodeIdentityTest {
         sharedSignInAnswer = "{\"ssoToken\":\"" + named + "\",\"expiresAt\":\"2026-10-15T10:00:00.5Z\"}";
         VelodeIdentity sharing = sharing();
 
-        assertThat(sharing.shareSignIn(session("valid-token"), BROWSER))
+        assertThat(sharing.shareSignIn(session(VALID_TOKEN), BROWSER))
             .contains(new SharedSignIn(named, Instant.parse("2026-10-15T10:00:00.5Z")));
         // The same token is one the application sends back, whatever Identity then says of it.
         assertThat(sharing.signInWithSharedSignIn(named, BROWSER).error()).isEqualTo(LoginStep.INVALID_SSO_SESSION);
@@ -2620,13 +2653,12 @@ class VelodeIdentityTest {
         assertThat(step.failed()).isFalse();
         assertThat(step.next()).isEqualTo(LoginStep.Next.DONE);
         assertThat(step.flow()).isNull();
-        assertThat(step.session().token()).isEqualTo("valid-token");
+        assertThat(step.session().accessToken()).isEqualTo(VALID_TOKEN);
         assertThat(step.session().user()).isEqualTo(new IdentityUser(UUID.fromString(USER_ID), "user@velode.io"));
-        assertThat(step.session().expiresAt()).isEqualTo(NOW.plus(Duration.ofDays(1)));
-        assertThat(paths).containsExactly("/login-flow/sso", "/verify");
+        assertThat(step.session().accessExpiresAt()).isEqualTo(NOW.plus(Duration.ofMinutes(15)));
+        assertThat(paths).containsExactly("/login-flow/sso");
         assertThat(sentTo("/login-flow/sso")).isEqualTo(Map.of("appSlug", "lista", "ssoToken", SSO_TOKEN,
             "ssoDomain", SSO_DOMAIN, "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT));
-        assertThat(sentTo("/verify")).isEqualTo(Map.of("appSlug", "lista", "token", "valid-token"));
 
         sharing.signInWithSharedSignIn(SSO_TOKEN, new Browser(BROWSER_ADDRESS, " "));
         assertThat(sentTo("/login-flow/sso")).isEqualTo(Map.of("appSlug", "lista", "ssoToken", SSO_TOKEN,
@@ -2641,8 +2673,7 @@ class VelodeIdentityTest {
         LoginStep step = sharing().signInWithSharedSignIn(DISOWNED_SSO_TOKEN, BROWSER);
 
         assertThat(step).isEqualTo(new LoginStep(null, null, null, LoginStep.LOGIN_FAILED));
-        assertThat(paths).containsExactly("/login-flow/sso", "/verify");
-        assertThat(sentTo("/verify")).containsEntry("token", "forged-token");
+        assertThat(paths).containsExactly("/login-flow/sso");
     }
 
     /**
@@ -2726,7 +2757,7 @@ class VelodeIdentityTest {
 
         assertThat(done.getStatus()).isEqualTo(200);
         assertThat(done.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
-        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
+        assertThat(done.getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(VALID_TOKEN);
         Cookie shared = done.getCookie(SSO_COOKIE);
         assertThat(shared).isNotNull();
         assertThat(shared.getValue()).isEqualTo(SSO_TOKEN);
@@ -2737,8 +2768,8 @@ class VelodeIdentityTest {
         assertThat(shared.getAttribute("SameSite")).isEqualTo("Lax");
         int lifetime = (int) Duration.ofDays(3).toSeconds();
         assertThat(shared.getMaxAge()).isBetween(lifetime - 10, lifetime);
-        assertThat(paths).containsExactly("/login-flow/start", "/login-flow/email-code", "/verify", "/login-flow/sso-start");
-        assertThat(sentTo("/login-flow/sso-start")).isEqualTo(Map.of("appSlug", "lista", "token", "valid-token",
+        assertThat(paths).containsExactly("/login-flow/start", "/login-flow/email-code", "/login-flow/sso-start");
+        assertThat(sentTo("/login-flow/sso-start")).isEqualTo(Map.of("appSlug", "lista", "token", VALID_TOKEN,
             "ssoDomain", SSO_DOMAIN, "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT));
 
         requests.clear();
@@ -2748,10 +2779,10 @@ class VelodeIdentityTest {
         assertThat(entered.getStatus()).isEqualTo(303);
         assertThat(entered.getHeader("Location")).isEqualTo("/calendar?view=week");
         assertThat(entered.getHeader("Cache-Control")).isEqualTo("no-store");
-        assertThat(entered.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo("valid-token");
-        assertThat(entered.getCookie(VelodeIdentity.SESSION_COOKIE).isHttpOnly()).isTrue();
+        assertThat(entered.getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(VALID_TOKEN);
+        assertThat(entered.getCookie(VelodeIdentity.ACCESS_COOKIE).isHttpOnly()).isTrue();
         assertThat(entered.getCookie(SSO_COOKIE)).isNull();
-        assertThat(paths).containsExactly("/login-flow/sso", "/verify");
+        assertThat(paths).containsExactly("/login-flow/sso");
         assertThat(sentTo("/login-flow/sso")).isEqualTo(Map.of("appSlug", "lista", "ssoToken", SSO_TOKEN,
             "ssoDomain", SSO_DOMAIN, "clientAddress", BROWSER_ADDRESS, "userAgent", USER_AGENT));
 
@@ -2759,22 +2790,22 @@ class VelodeIdentityTest {
         requests.clear();
         paths.clear();
         MockHttpServletResponse already = send(filter, ssoRequest("/calendar", shared,
-            new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token")));
+            new Cookie(VelodeIdentity.ACCESS_COOKIE, VALID_TOKEN)));
 
         assertThat(already.getStatus()).isEqualTo(303);
         assertThat(already.getHeader("Location")).isEqualTo("/calendar");
         assertThat(already.getCookies()).isEmpty();
-        assertThat(paths).containsExactly("/verify");
+        assertThat(paths).isEmpty();
 
         // Signing out ends the session at Identity and drops the domain's cookie with the application's own.
         MockHttpServletRequest logout = new MockHttpServletRequest("POST", "/velode-identity/logout");
         logout.addHeader("Origin", "https://lista.velode.io");
-        logout.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"), shared);
+        logout.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, VALID_TOKEN), shared);
         MockHttpServletResponse signedOut = send(filter, logout);
 
         assertThat(signedOut.getStatus()).isEqualTo(303);
         assertThat(paths.getLast()).isEqualTo("/session/revoke");
-        assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
+        assertThat(signedOut.getCookie(VelodeIdentity.ACCESS_COOKIE).getMaxAge()).isZero();
         assertThat(signedOut.getCookie(SSO_COOKIE).getMaxAge()).isZero();
         assertThat(signedOut.getCookie(SSO_COOKIE).getValue()).isEmpty();
         assertThat(signedOut.getCookie(SSO_COOKIE).getDomain()).isEqualTo(SSO_DOMAIN);
@@ -2809,8 +2840,7 @@ class VelodeIdentityTest {
             assertThat(refused.getHeader("Location")).as(token).isEqualTo("/login?returnTo=%2Fcalendar");
             assertThat(refused.getCookies()).as(token).isEmpty();
         }
-        assertThat(paths).containsExactly("/login-flow/sso", "/login-flow/sso", "/login-flow/sso", "/login-flow/sso",
-            "/verify");
+        assertThat(paths).containsExactly("/login-flow/sso", "/login-flow/sso", "/login-flow/sso", "/login-flow/sso");
 
         // A cookie that holds no token of Identity's is dropped without asking Identity about it.
         int asked = paths.size();
@@ -2847,11 +2877,11 @@ class VelodeIdentityTest {
 
             assertThat(done.getStatus()).as(obstacle).isEqualTo(200);
             assertThat(done.getContentAsString()).as(obstacle).isEqualTo("{\"next\":\"DONE\"}");
-            assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).as(obstacle).isEqualTo("valid-token");
+            assertThat(done.getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).as(obstacle).isEqualTo(VALID_TOKEN);
             assertThat(done.getCookie("velode_identity_flow").getMaxAge()).as(obstacle).isZero();
             assertThat(done.getCookie(SSO_COOKIE)).as(obstacle).isNull();
             assertThat(paths).as(obstacle)
-                .containsExactly("/login-flow/start", "/login-flow/email-code", "/verify", "/login-flow/sso-start");
+                .containsExactly("/login-flow/start", "/login-flow/email-code", "/login-flow/sso-start");
         }
     }
 
@@ -2870,8 +2900,8 @@ class VelodeIdentityTest {
 
         assertThat(done.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
         assertThat(done.getCookie(SSO_COOKIE)).isNull();
-        assertThat(done.getCookies()).hasSize(2);
-        assertThat(paths).containsExactly("/login-flow/start", "/login-flow/email-code", "/verify");
+        assertThat(done.getCookies()).hasSize(3);
+        assertThat(paths).containsExactly("/login-flow/start", "/login-flow/email-code");
 
         requests.clear();
         paths.clear();
@@ -2927,7 +2957,7 @@ class VelodeIdentityTest {
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.setRemoteAddr(BROWSER_ADDRESS);
         request.addHeader("User-Agent", USER_AGENT);
-        request.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, token));
+        request.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, token));
         return request;
     }
 
@@ -2937,7 +2967,7 @@ class VelodeIdentityTest {
         request.setRemoteAddr(BROWSER_ADDRESS);
         request.addHeader("User-Agent", USER_AGENT);
         if (token != null) {
-            request.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, token));
+            request.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, token));
         }
         if (body != null) {
             request.setContentType("application/json");
@@ -2997,12 +3027,12 @@ class VelodeIdentityTest {
     /** A session of the user of the tests in this application, as a sign-in hands it over. */
     private static IdentitySession session(String token) {
         return new IdentitySession(new IdentityUser(UUID.fromString(USER_ID), "user@velode.io"), token,
-            NOW.plus(Duration.ofDays(1)));
+            NOW.plus(Duration.ofMinutes(15)), VALID_REFRESH, NOW.plus(Duration.ofDays(7)), NOW.plus(Duration.ofDays(30)));
     }
 
     /** The application as it is when it shares its sign-in under the domain of the tests. */
     private VelodeIdentity sharing() {
-        return new VelodeIdentity(sharingProperties(SSO_DOMAIN), connections, new IdentityClient(properties().url()));
+        return new VelodeIdentity(sharingProperties(SSO_DOMAIN), connections, new IdentityClient(properties().url()), clock);
     }
 
     private VelodeIdentityProperties sharingProperties(String ssoDomain) {
@@ -3051,9 +3081,19 @@ class VelodeIdentityTest {
         return "http://localhost:" + identity.getAddress().getPort();
     }
 
-    /** Identity's address document, with the fields that are given. */
-    private static String addresses(String organizationId, String apiUrl, String loginUrl) {
+    /** Identity's address document, with the fields that are given and the organization's signing keys. */
+    private String addresses(String organizationId, String apiUrl, String loginUrl) {
+        return addresses(organizationId, apiUrl, loginUrl, ISSUER, host() + "/o/" + ORGANIZATION + "/.well-known/jwks.json");
+    }
+
+    private static String addresses(String organizationId, String apiUrl, String loginUrl, String issuer, String jwksUri) {
         List<String> fields = new ArrayList<>();
+        if (issuer != null) {
+            fields.add("\"issuer\":\"" + issuer + "\"");
+        }
+        if (jwksUri != null) {
+            fields.add("\"jwksUri\":\"" + jwksUri + "\"");
+        }
         if (organizationId != null) {
             fields.add("\"organizationId\":\"" + organizationId + "\"");
         }
@@ -3071,7 +3111,7 @@ class VelodeIdentityTest {
     ) {
         ConnectionManager restarted = manager();
         restarted.maintain();
-        return call.apply(new VelodeIdentity(properties(), restarted, new IdentityClient(properties().url())));
+        return call.apply(new VelodeIdentity(properties(), restarted, new IdentityClient(properties().url()), clock));
     }
 
     private void connect() {
@@ -3082,235 +3122,366 @@ class VelodeIdentityTest {
         paths.clear();
     }
 
-    /** An application checks its user on every request; Identity is asked once while its answer is fresh. */
+    /** A request carrying the given cookies of the connector, from the browser of the tests. */
+    private static MockHttpServletRequest carrying(String access, String refresh) {
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/projects");
+        List<Cookie> cookies = new ArrayList<>();
+        if (access != null) {
+            cookies.add(new Cookie(VelodeIdentity.ACCESS_COOKIE, access));
+        }
+        if (refresh != null) {
+            cookies.add(new Cookie(VelodeIdentity.REFRESH_COOKIE, refresh));
+        }
+        if (!cookies.isEmpty()) {
+            request.setCookies(cookies.toArray(Cookie[]::new));
+        }
+        return request;
+    }
+
+    /** The request as the application gets it, after the connector's filter, and what the filter answered. */
+    private MockHttpServletResponse filtered(MockHttpServletRequest request) throws Exception {
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        MockFilterChain chain = new MockFilterChain();
+        new VelodeIdentityFilter(velodeIdentity, properties().appOrigin(), "/login", "/").doFilter(request, response, chain);
+        assertThat(chain.getRequest()).isSameAs(request);
+        return response;
+    }
+
+    /** Every request checks its user; with a valid access token Identity is not asked, and its keys are read once. */
     @Test
-    void should_AskIdentityOnce_when_SameSessionIsVerifiedAgainSoon() {
-        AtomicLong nanos = new AtomicLong();
-        VelodeIdentity remembering = remembering(Duration.ofSeconds(5), nanos);
+    void should_RecogniseTheUserWithoutAskingIdentity_when_TheAccessTokenIsValid() {
+        connect();
 
-        assertThat(remembering.verify("valid-token")).isPresent();
-        nanos.addAndGet(Duration.ofMillis(3_999).toNanos());
-        assertThat(remembering.verify("valid-token")).hasValueSatisfying(user -> {
-            assertThat(user.userId()).hasToString(USER_ID);
-            assertThat(user.email()).isEqualTo("user@velode.io");
-        });
+        for (int request = 0; request < 3; request++) {
+            assertThat(velodeIdentity.currentUser(carrying(VALID_TOKEN, VALID_REFRESH))).hasValueSatisfying(user -> {
+                assertThat(user.userId()).hasToString(USER_ID);
+                assertThat(user.email()).isEqualTo("user@velode.io");
+            });
+        }
 
-        assertThat(verifications()).isOne();
+        assertThat(paths).isEmpty();
+        assertThat(keyReads.get()).isOne();
+        assertThat(velodeIdentity.currentUser(carrying(null, VALID_REFRESH))).isEmpty();
+        assertThat(velodeIdentity.currentUser(new MockHttpServletRequest())).isEmpty();
+    }
+
+    /** Before the application is approved nobody is anybody, whatever token the browser holds. */
+    @Test
+    void should_RecogniseNobody_when_TheApplicationIsNotConnected() {
+        assertThat(velodeIdentity.currentUser(carrying(VALID_TOKEN, VALID_REFRESH))).isEmpty();
+        assertThat(keyReads.get()).isZero();
+    }
+
+    /** Only a token Identity signed for this application, in this organization, and still in force, is anybody's. */
+    @ParameterizedTest
+    @ValueSource(strings = {"issuer", "audience", "organization", "type", "unknown-key", "expired", "not-yet",
+        "tampered", "symmetric", "no-session", "not-a-user", "not-a-token"})
+    void should_RecogniseNobody_when_TheAccessTokenIsNotOneIdentitySignedForThisApplication(String flaw) throws Exception {
+        connect();
+        Instant expires = NOW.plus(Duration.ofMinutes(15));
+        String token = switch (flaw) {
+            case "issuer" -> signed(SIGNING_KEY, JwtValidator.ACCESS_TOKEN,
+                claims(USER_ID, flaw, expires).issuer("https://iam.velode.io/o/" + OTHER_USER_ID).build());
+            case "audience" -> signed(SIGNING_KEY, JwtValidator.ACCESS_TOKEN,
+                claims(USER_ID, flaw, expires).audience("another-app").build());
+            case "organization" -> signed(SIGNING_KEY, JwtValidator.ACCESS_TOKEN,
+                claims(USER_ID, flaw, expires).claim("org", OTHER_USER_ID).build());
+            case "type" -> signed(SIGNING_KEY, com.nimbusds.jose.JOSEObjectType.JWT, claims(USER_ID, flaw, expires).build());
+            case "unknown-key" -> accessToken(generatedKey("signing-key"), USER_ID, flaw, expires);
+            case "expired" -> accessToken(SIGNING_KEY, USER_ID, flaw, NOW.minus(Duration.ofSeconds(61)));
+            case "not-yet" -> signed(SIGNING_KEY, JwtValidator.ACCESS_TOKEN,
+                claims(USER_ID, flaw, expires).notBeforeTime(java.util.Date.from(NOW.plus(Duration.ofMinutes(2)))).build());
+            case "tampered" -> {
+                String[] parts = VALID_TOKEN.split("\\.");
+                yield parts[0] + "." + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+                    claims(OTHER_USER_ID, flaw, expires).build().toString().getBytes(StandardCharsets.UTF_8)) + "." + parts[2];
+            }
+            case "symmetric" -> {
+                SignedJWT jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.HS256).type(JwtValidator.ACCESS_TOKEN)
+                    .keyID(SIGNING_KEY.getKeyID()).build(), claims(USER_ID, flaw, expires).build());
+                jwt.sign(new com.nimbusds.jose.crypto.MACSigner(new byte[32]));
+                yield jwt.serialize();
+            }
+            case "no-session" -> signed(SIGNING_KEY, JwtValidator.ACCESS_TOKEN,
+                claims(USER_ID, flaw, expires).claim("sid", null).build());
+            case "not-a-user" -> signed(SIGNING_KEY, JwtValidator.ACCESS_TOKEN, claims("someone", flaw, expires).build());
+            default -> "not.a.token";
+        };
+
+        assertThat(velodeIdentity.currentUser(carrying(token, null))).as(flaw).isEmpty();
+        assertThat(paths).isEmpty();
+    }
+
+    /** Clocks disagree a little: a token is taken a minute either side of its time, and not more. */
+    @Test
+    void should_ForgiveAMinuteOfClockSkew() {
+        connect();
+        clock.advance(Duration.ofMinutes(16));
+        assertThat(velodeIdentity.currentUser(carrying(VALID_TOKEN, null))).isPresent();
+        clock.advance(Duration.ofSeconds(1));
+        assertThat(velodeIdentity.currentUser(carrying(VALID_TOKEN, null))).isEmpty();
+    }
+
+    /** Identity may start signing with a new key: a token signed with it makes the keys be read again, once a minute. */
+    @Test
+    void should_ReadTheKeysAgain_when_ATokenIsSignedWithANewOne() {
+        connect();
+        assertThat(velodeIdentity.currentUser(carrying(VALID_TOKEN, null))).isPresent();
+        publishedKeys = new JWKSet(List.of(SIGNING_KEY.toPublicJWK(), NEXT_KEY.toPublicJWK()));
+        String signedWithNext = accessToken(NEXT_KEY, USER_ID, "next", NOW.plus(Duration.ofMinutes(15)));
+
+        assertThat(velodeIdentity.currentUser(carrying(signedWithNext, null))).isEmpty();
+        assertThat(keyReads.get()).isOne();
+
+        clock.advance(Duration.ofSeconds(61));
+        assertThat(velodeIdentity.currentUser(carrying(signedWithNext, null))).isPresent();
+        assertThat(velodeIdentity.currentUser(carrying(signedWithNext, null))).isPresent();
+        assertThat(keyReads.get()).isEqualTo(2);
+
+        // A key Identity withdrew stops being taken once the keys are read again.
+        publishedKeys = new JWKSet(NEXT_KEY.toPublicJWK());
+        clock.advance(Duration.ofMinutes(5));
+        assertThat(velodeIdentity.currentUser(carrying(
+            accessToken(SIGNING_KEY, USER_ID, "withdrawn", clock.instant().plus(Duration.ofMinutes(10))), null))).isEmpty();
+        assertThat(keyReads.get()).isEqualTo(3);
+    }
+
+    /** Without Identity's keys no token can be checked: the application hears that Identity cannot be reached. */
+    @Test
+    void should_SayIdentityIsUnavailable_when_ItsKeysWereNeverRead() {
+        connect();
+        outOfReach = true;
+
+        assertThatThrownBy(() -> velodeIdentity.currentUser(carrying(VALID_TOKEN, null)))
+            .isInstanceOf(IdentityUnavailableException.class);
+        // A request does not wait for Identity again before a few seconds.
+        int reads = keyReads.get();
+        assertThatThrownBy(() -> velodeIdentity.currentUser(carrying(VALID_TOKEN, null)))
+            .isInstanceOf(IdentityUnavailableException.class);
+        assertThat(keyReads.get()).isEqualTo(reads);
+
+        outOfReach = false;
+        clock.advance(Duration.ofSeconds(5));
+        assertThat(velodeIdentity.currentUser(carrying(VALID_TOKEN, null))).isPresent();
+    }
+
+    /** A token far from expiry is not renewed: the request goes through without asking Identity. */
+    @Test
+    void should_NotRenew_when_TheAccessTokenIsFarFromExpiry() throws Exception {
+        connect();
+        MockHttpServletRequest request = carrying(VALID_TOKEN, VALID_REFRESH);
+
+        MockHttpServletResponse response = filtered(request);
+
+        assertThat(response.getCookies()).isEmpty();
+        assertThat(paths).isEmpty();
+        assertThat(velodeIdentity.currentUser(request)).isPresent();
     }
 
     /**
-     * A user who keeps working never waits: near the end of the time a confirmation stands, the session is
-     * confirmed again away from the request, and the answer that stood is given meanwhile.
+     * Three minutes before the access token expires, the request renews the session: the browser gets the new pair
+     * of tokens and the application, already in this request, the user and the new access token.
      */
     @Test
-    void should_ConfirmAgainWithoutWaiting_when_SessionIsStillInUseNearTheEndOfItsTime() {
-        AtomicLong nanos = new AtomicLong();
-        List<Runnable> renewals = new ArrayList<>();
-        VelodeIdentity remembering = remembering(Duration.ofSeconds(5), nanos, renewals::add);
-        assertThat(remembering.verify("valid-token")).isPresent();
+    void should_RenewTheSession_when_TheAccessTokenIsAboutToExpire() throws Exception {
+        connect();
+        clock.advance(Duration.ofMinutes(13));
+        MockHttpServletRequest request = carrying(VALID_TOKEN, VALID_REFRESH);
 
-        nanos.addAndGet(Duration.ofSeconds(4).toNanos());
-        assertThat(remembering.verify("valid-token")).isPresent();
-        assertThat(remembering.verify("valid-token")).isPresent();
-        assertThat(verifications()).isOne();
-        assertThat(renewals).hasSize(1);
+        MockHttpServletResponse response = filtered(request);
 
-        renewals.removeFirst().run();
-        assertThat(verifications()).isEqualTo(2);
-        // The renewal counts from when it was made: nine seconds after the first answer the session still stands.
-        nanos.addAndGet(Duration.ofMillis(3_999).toNanos());
-        assertThat(remembering.verify("valid-token")).isPresent();
-        assertThat(verifications()).isEqualTo(2);
-        assertThat(renewals).isEmpty();
+        assertThat(paths).containsExactly("/session/refresh");
+        assertThat(sent(requests.getLast())).containsEntry("appSlug", "lista").containsEntry("refreshToken", VALID_REFRESH);
+        Cookie access = response.getCookie(VelodeIdentity.ACCESS_COOKIE);
+        Cookie refresh = response.getCookie(VelodeIdentity.REFRESH_COOKIE);
+        assertThat(access.getValue()).isEqualTo(RENEWED_TOKEN);
+        assertThat(refresh.getValue()).isEqualTo(RENEWED_REFRESH);
+        for (Cookie cookie : List.of(access, refresh)) {
+            assertThat(cookie.isHttpOnly()).isTrue();
+            assertThat(cookie.getSecure()).isTrue();
+            assertThat(cookie.getAttribute("SameSite")).isEqualTo("Lax");
+        }
+        assertThat(velodeIdentity.currentUser(request)).hasValueSatisfying(user ->
+            assertThat(user.userId()).hasToString(USER_ID));
+        // A step on the account in the same request goes to Identity with the new access token.
+        velodeIdentity.secondFactor(request);
+        assertThat(sent(requests.getLast())).containsEntry("token", RENEWED_TOKEN);
     }
 
-    /** A user who signs out elsewhere or loses access is refused as soon as the session is confirmed again. */
+    /** A browser without an access token, or with an expired one, is renewed with its refresh token. */
     @Test
-    void should_RefuseUser_when_IdentityNoLongerConfirmsTheSession() {
-        AtomicLong nanos = new AtomicLong();
-        List<Runnable> renewals = new ArrayList<>();
-        VelodeIdentity remembering = remembering(Duration.ofSeconds(5), nanos, renewals::add);
-        assertThat(remembering.verify("valid-token")).isPresent();
-        sessionEnded = true;
+    void should_RenewTheSession_when_TheAccessTokenIsMissingOrExpired() throws Exception {
+        connect();
+        MockHttpServletRequest missing = carrying(null, VALID_REFRESH);
+        assertThat(filtered(missing).getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(RENEWED_TOKEN);
+        assertThat(velodeIdentity.currentUser(missing)).isPresent();
 
-        nanos.addAndGet(Duration.ofSeconds(4).toNanos());
-        assertThat(remembering.verify("valid-token")).isPresent();
-        renewals.removeFirst().run();
-        assertThat(remembering.verify("valid-token")).isEmpty();
-        assertThat(verifications()).isEqualTo(2);
-
-        // Without any request in between, the confirmation simply ends with its time.
-        VelodeIdentity idle = remembering(Duration.ofSeconds(5), nanos, renewals::add);
-        sessionEnded = false;
-        assertThat(idle.verify("valid-token")).isPresent();
-        sessionEnded = true;
-        nanos.addAndGet(Duration.ofSeconds(5).toNanos());
-        assertThat(idle.verify("valid-token")).isEmpty();
-        assertThat(renewals).isEmpty();
+        clock.advance(Duration.ofMinutes(20));
+        MockHttpServletRequest expired = carrying(VALID_TOKEN, VALID_REFRESH);
+        assertThat(filtered(expired).getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(RENEWED_TOKEN);
+        assertThat(velodeIdentity.currentUser(expired)).isPresent();
+        assertThat(paths).containsExactly("/session/refresh", "/session/refresh");
     }
 
-    /** A cookie Identity refuses costs one call, not one per request, and is asked about again when its time ends. */
+    /** Requests of one browser that renew at once use the refresh token once, on this replica. */
     @Test
-    void should_RememberARefusalForTheSameTime() {
-        AtomicLong nanos = new AtomicLong();
-        VelodeIdentity remembering = remembering(Duration.ofSeconds(5), nanos);
-
-        assertThat(remembering.verify("expired-token")).isEmpty();
-        assertThat(remembering.verify("expired-token")).isEmpty();
-        assertThat(remembering.verify(" ")).isEmpty();
-        assertThat(verifications()).isOne();
-
-        nanos.addAndGet(Duration.ofSeconds(5).toNanos());
-        assertThat(remembering.verify("expired-token")).isEmpty();
-        assertThat(verifications()).isEqualTo(2);
+    void should_RenewOnce_when_ManyRequestsRenewTheSameSessionAtOnce() throws Exception {
+        connect();
+        clock.advance(Duration.ofMinutes(14));
+        CountDownLatch arrived = new CountDownLatch(1);
+        CountDownLatch answer = new CountDownLatch(1);
+        verificationArrived = arrived;
+        holdVerification = answer;
+        ExecutorService browser = Executors.newFixedThreadPool(4);
+        try {
+            List<Future<MockHttpServletResponse>> responses = new ArrayList<>();
+            responses.add(browser.submit(() -> filtered(carrying(VALID_TOKEN, VALID_REFRESH))));
+            assertThat(arrived.await(10, TimeUnit.SECONDS)).isTrue();
+            for (int request = 0; request < 3; request++) {
+                responses.add(browser.submit(() -> filtered(carrying(VALID_TOKEN, VALID_REFRESH))));
+            }
+            Thread.sleep(200);
+            answer.countDown();
+            for (Future<MockHttpServletResponse> response : responses) {
+                assertThat(response.get(10, TimeUnit.SECONDS).getCookie(VelodeIdentity.ACCESS_COOKIE).getValue())
+                    .isEqualTo(RENEWED_TOKEN);
+            }
+        } finally {
+            browser.shutdownNow();
+            holdVerification = null;
+        }
+        assertThat(paths).containsExactly("/session/refresh");
     }
 
-    /** Only what Identity said about the session is remembered, not that it could not be asked or was busy. */
+    /** A session Identity ended loses its cookies at the next renewal, and its user is nobody from then on. */
     @Test
-    void should_RememberNothing_when_IdentityDidNotAnswerAboutTheSession() {
-        VelodeIdentity unconnected = new VelodeIdentity(
-            properties(Duration.ofSeconds(5), 100), connections, new IdentityClient(properties().url()),
-            new AtomicLong()::get, Runnable::run);
-        assertThat(unconnected.verify("valid-token")).isEmpty();
+    void should_DropTheSession_when_IdentityNoLongerRenewsIt() throws Exception {
+        connect();
+        clock.advance(Duration.ofMinutes(14));
+        MockHttpServletRequest request = carrying(VALID_TOKEN, REVOKED_REFRESH);
 
-        VelodeIdentity remembering = remembering(Duration.ofSeconds(5), new AtomicLong());
-        assertThat(remembering.verify("valid-token")).isPresent();
-        assertThat(unconnected.verify("valid-token")).isPresent();
+        MockHttpServletResponse response = filtered(request);
+
+        assertThat(response.getCookie(VelodeIdentity.ACCESS_COOKIE).getMaxAge()).isZero();
+        assertThat(response.getCookie(VelodeIdentity.REFRESH_COOKIE).getMaxAge()).isZero();
+        assertThat(velodeIdentity.currentUser(request)).isEmpty();
+    }
+
+    /** A user the application no longer admits is nobody, though the session's cookies stay. */
+    @Test
+    void should_RecogniseNobody_when_IdentityRefusesToRenewForAnotherReason() throws Exception {
+        connect();
+        clock.advance(Duration.ofMinutes(14));
+        MockHttpServletRequest request = carrying(VALID_TOKEN, DENIED_REFRESH);
+
+        MockHttpServletResponse response = filtered(request);
+
+        assertThat(response.getCookies()).isEmpty();
+        assertThat(velodeIdentity.currentUser(request)).isEmpty();
+    }
+
+    /**
+     * While Identity cannot be reached, users at work keep working: an access token that has not expired stands,
+     * and one that has stands for the outage grace, an hour unless configured. Once Identity is back the session is
+     * renewed as usual.
+     */
+    @Test
+    void should_KeepUsersAtWork_when_IdentityCannotBeReachedToRenew(CapturedOutput output) throws Exception {
+        connect();
+        assertThat(velodeIdentity.currentUser(carrying(VALID_TOKEN, null))).isPresent();
+        outOfReach = true;
+
+        clock.advance(Duration.ofMinutes(14));
+        MockHttpServletRequest dueForRenewal = carrying(VALID_TOKEN, VALID_REFRESH);
+        assertThat(filtered(dueForRenewal).getCookies()).isEmpty();
+        assertThat(velodeIdentity.currentUser(dueForRenewal)).isPresent();
+        assertThat(output).doesNotContain("outage-grace");
+
+        clock.advance(Duration.ofMinutes(50));
+        MockHttpServletRequest expired = carrying(VALID_TOKEN, VALID_REFRESH);
+        assertThat(filtered(expired).getCookies()).isEmpty();
+        assertThat(velodeIdentity.currentUser(expired)).isPresent();
+        assertThat(output).contains("velode.identity.outage-grace");
+        // Only through the filter, which tried to renew: the application's own check takes no expired token.
+        assertThat(velodeIdentity.currentUser(carrying(VALID_TOKEN, VALID_REFRESH))).isEmpty();
+
+        clock.advance(Duration.ofMinutes(13));
+        MockHttpServletRequest tooLate = carrying(VALID_TOKEN, VALID_REFRESH);
+        filtered(tooLate);
+        assertThat(velodeIdentity.currentUser(tooLate)).isEmpty();
+
+        // Once Identity is back, the session is renewed as usual.
+        outOfReach = false;
+        filtered(carrying(VALID_TOKEN, VALID_REFRESH));
+        assertThat(paths).containsExactly("/session/refresh");
+    }
+
+    /** A busy Identity is one that cannot renew; a session it refused never gets the outage grace. */
+    @Test
+    void should_GiveNoGrace_when_IdentityRefusedTheSession() throws Exception {
+        connect();
+        clock.advance(Duration.ofMinutes(20));
 
         identityBusy = true;
-        assertThat(remembering.verify("valid-token-2")).isEmpty();
+        MockHttpServletRequest busy = carrying(VALID_TOKEN, VALID_REFRESH);
+        filtered(busy);
+        assertThat(velodeIdentity.currentUser(busy)).isPresent();
+
         identityBusy = false;
-        assertThat(remembering.verify("valid-token-2")).isPresent();
+        MockHttpServletRequest refused = carrying(VALID_TOKEN, REVOKED_REFRESH);
+        filtered(refused);
+        assertThat(velodeIdentity.currentUser(refused)).isEmpty();
     }
 
+    /** No grace at all when the application asks for none. */
     @Test
-    void should_AskIdentityEveryTime_when_NothingIsRemembered() {
-        VelodeIdentity asking = remembering(Duration.ZERO, new AtomicLong());
+    void should_GiveNoGrace_when_TheApplicationAsksForNone() throws Exception {
+        VelodeIdentityProperties strict = new VelodeIdentityProperties(properties().url(), properties().appUrl(), null,
+            null, null, Duration.ZERO, INVITATION, null, null, null);
+        velodeIdentity = new VelodeIdentity(strict, connections, new IdentityClient(strict.url()), clock);
+        connect();
+        assertThat(velodeIdentity.currentUser(carrying(VALID_TOKEN, null))).isPresent();
+        outOfReach = true;
+        clock.advance(Duration.ofMinutes(17));
 
-        assertThat(asking.verify("valid-token")).isPresent();
-        assertThat(asking.verify("valid-token")).isPresent();
-        assertThat(asking.verify("expired-token")).isEmpty();
-        assertThat(asking.verify("expired-token")).isEmpty();
-
-        assertThat(verifications()).isEqualTo(4);
+        MockHttpServletRequest expired = carrying(VALID_TOKEN, VALID_REFRESH);
+        filtered(expired);
+        assertThat(velodeIdentity.currentUser(expired)).isEmpty();
     }
 
-    /** Requests that need the same answer at the same moment wait for one call to Identity. */
+    /** What must not wait for the token to expire asks Identity, every time, with the request's access token. */
     @Test
-    void should_AskIdentityOnce_when_ManyRequestsVerifyTheSameSessionAtOnce() throws Exception {
-        VelodeIdentity remembering = remembering(Duration.ofSeconds(5), new AtomicLong());
-        CountDownLatch asked = new CountDownLatch(1);
-        CountDownLatch answer = new CountDownLatch(1);
-        verificationArrived = asked;
-        holdVerification = answer;
+    void should_AskIdentity_when_TheApplicationVerifiesRemotely() {
+        connect();
+        MockHttpServletRequest request = carrying(VALID_TOKEN, VALID_REFRESH);
 
-        try (ExecutorService requests = Executors.newFixedThreadPool(8)) {
-            List<Future<Optional<VelodeIdentity.IdentityUser>>> verified = new ArrayList<>();
-            for (int request = 0; request < 8; request++) {
-                verified.add(requests.submit(() -> remembering.verify("valid-token")));
-            }
-            await(asked);
-            // Give the other seven time to arrive while Identity has not answered the first.
-            TimeUnit.MILLISECONDS.sleep(300);
-            answer.countDown();
-            for (Future<Optional<VelodeIdentity.IdentityUser>> one : verified) {
-                assertThat(one.get(10, TimeUnit.SECONDS)).isPresent();
-            }
-        }
+        assertThat(velodeIdentity.verifyRemotely(request)).hasValueSatisfying(user ->
+            assertThat(user.userId()).hasToString(USER_ID));
+        assertThat(velodeIdentity.verifyRemotely(request)).isPresent();
+        assertThat(paths).containsExactly("/verify", "/verify");
+        assertThat(sent(requests.getLast())).containsEntry("token", VALID_TOKEN);
 
-        assertThat(verifications()).isOne();
-    }
-
-    /** Signing in tells whose session it is, so the first page after it does not ask Identity again. */
-    @Test
-    void should_NotAskAgain_when_SessionWasJustIssuedBySignIn() {
-        VelodeIdentity ownPage = remembering(Duration.ofSeconds(5), new AtomicLong());
-        LoginStep started = ownPage.startLogin("user@velode.io", BROWSER, null);
-        assertThat(ownPage.submitLoginCode(started.flow(), "12345678", BROWSER).failed()).isFalse();
-        assertThat(verifications()).isOne();
-        assertThat(ownPage.verify("valid-token")).isPresent();
-        assertThat(verifications()).isOne();
-    }
-
-    @Test
-    void should_AskIdentityAgain_when_ApplicationForgetsTheSession() {
-        VelodeIdentity remembering = remembering(Duration.ofSeconds(5), new AtomicLong());
-        assertThat(remembering.verify("valid-token")).isPresent();
-
-        remembering.forget("another-token");
-        remembering.forget(null);
-        assertThat(remembering.verify("valid-token")).isPresent();
-        assertThat(verifications()).isOne();
-
-        remembering.forget("valid-token");
         sessionEnded = true;
-        assertThat(remembering.verify("valid-token")).isEmpty();
-        assertThat(verifications()).isEqualTo(2);
+        assertThat(velodeIdentity.verifyRemotely(request)).isEmpty();
+        assertThat(velodeIdentity.currentUser(request)).isPresent();
+        assertThat(velodeIdentity.verifyRemotely(new MockHttpServletRequest())).isEmpty();
+        assertThat(paths).hasSize(3);
     }
 
-    /** A sign-in is confirmed with Identity itself, whatever was remembered about its token. */
+    /** A sign-in hands over a session only once its access token checks out here, and asks Identity nothing more. */
     @Test
-    void should_AskIdentity_when_ConfirmingTheSessionOfASignIn() {
-        VelodeIdentity remembering = remembering(Duration.ofSeconds(5), new AtomicLong());
-        assertThat(remembering.verify("valid-token")).isPresent();
-        sessionEnded = true;
+    void should_CheckTheAccessTokenOfASignInHere() {
+        connect();
+        LoginFlow flow = velodeIdentity.startLogin("user@velode.io", BROWSER, null).flow();
 
-        LoginStep started = remembering.startLogin("user@velode.io", BROWSER, null);
-        LoginStep finished = remembering.submitLoginCode(started.flow(), "12345678", BROWSER);
+        LoginStep done = velodeIdentity.submitLoginCode(flow, "12345678", BROWSER);
 
-        assertThat(finished.failed()).isTrue();
-        assertThat(finished.error()).isEqualTo(LoginStep.LOGIN_FAILED);
-    }
-
-    /** A full memory keeps answering for the sessions it holds; the others are asked about every time. */
-    @Test
-    void should_KeepWhatItRemembers_when_MemoryIsFull() {
-        AtomicLong nanos = new AtomicLong();
-        connectOnce();
-        VelodeIdentity small = new VelodeIdentity(
-            properties(Duration.ofSeconds(5), 2), connections, new IdentityClient(properties().url()),
-            nanos::get, Runnable::run);
-
-        assertThat(small.verify("valid-token-1")).isPresent();
-        assertThat(small.verify("valid-token-2")).isPresent();
-        assertThat(small.verify("valid-token-3")).isPresent();
-        assertThat(small.verify("valid-token-3")).isPresent();
-        assertThat(small.verify("valid-token-1")).isPresent();
-        assertThat(small.verify("valid-token-2")).isPresent();
-        assertThat(verifications()).isEqualTo(4);
-
-        // Once the first two have expired there is room again.
-        nanos.addAndGet(Duration.ofSeconds(6).toNanos());
-        assertThat(small.verify("valid-token-3")).isPresent();
-        assertThat(small.verify("valid-token-3")).isPresent();
-        assertThat(verifications()).isEqualTo(5);
-    }
-
-    /** An application connected to Identity that trusts what it said for the given time on the given clock. */
-    private VelodeIdentity remembering(Duration kept, AtomicLong nanos) {
-        return remembering(kept, nanos, Runnable::run);
-    }
-
-    private VelodeIdentity remembering(Duration kept, AtomicLong nanos, Executor renewals) {
-        connectOnce();
-        VelodeIdentityProperties properties = properties(kept, 100);
-        return new VelodeIdentity(properties, connections, new IdentityClient(properties.url()), nanos::get, renewals);
-    }
-
-    private void connectOnce() {
-        if (approvedKey == null) {
-            connections.maintain();
-            approve();
-            connections.maintain();
-        }
-    }
-
-    private VelodeIdentityProperties properties(Duration kept, int size) {
-        return new VelodeIdentityProperties(properties().url(), properties().appUrl(), null, null, kept, size, INVITATION, null, null, null);
-    }
-
-    private synchronized long verifications() {
-        return requests.stream().filter(body -> body.contains("\"token\":")).count();
+        assertThat(done.next()).isEqualTo(LoginStep.Next.DONE);
+        assertThat(done.session().accessToken()).isEqualTo(VALID_TOKEN);
+        assertThat(done.session().refreshToken()).isEqualTo(VALID_REFRESH);
+        assertThat(done.session().refreshExpiresAt()).isEqualTo(NOW.plus(Duration.ofDays(7)));
+        assertThat(done.session().sessionExpiresAt()).isEqualTo(NOW.plus(Duration.ofDays(30)));
+        assertThat(paths).containsExactly("/login-flow/start", "/login-flow/email-code");
     }
 
     /** An application at rest reads its stored connection once a minute, not every ten seconds. */
@@ -3357,7 +3528,7 @@ class VelodeIdentityTest {
 
     private VelodeIdentityProperties properties(String invitation) {
         return new VelodeIdentityProperties(
-            "http://localhost:" + identity.getAddress().getPort() + "/o/" + ORGANIZATION + "/", "https://lista.velode.io/", null, null, Duration.ZERO, null,
+            "http://localhost:" + identity.getAddress().getPort() + "/o/" + ORGANIZATION + "/", "https://lista.velode.io/", null, null, null, null,
             invitation, null, null, null);
     }
 
@@ -3370,7 +3541,7 @@ class VelodeIdentityTest {
 
     /** The access list of a restricted application: only the owner's own session reads or changes it. */
     private void applicationUsers(HttpExchange exchange, String body) throws IOException {
-        if (!body.contains("\"token\":\"valid-token\"")) {
+        if (!body.contains("\"token\":\"" + VALID_TOKEN + "\"")) {
             respond(exchange, 401, "{\"status\":401,\"error\":\"INVALID_SESSION\",\"message\":\"The session is not valid\"}");
         } else if (body.contains("\"email\":\"owner@example.com\"")) {
             respond(exchange, 409, "{\"status\":409,\"error\":\"CANNOT_REMOVE_SELF\",\"message\":\"No\"}");
@@ -3396,7 +3567,7 @@ class VelodeIdentityTest {
             exchange.close();
             return;
         }
-        if ("/verify".equals(path) && holdVerification != null) {
+        if (("/verify".equals(path) || "/session/refresh".equals(path)) && holdVerification != null) {
             verificationArrived.countDown();
             await(holdVerification);
         }
@@ -3425,26 +3596,28 @@ class VelodeIdentityTest {
             applicationUsers(exchange, body);
         } else if (body.contains("incomplete-")) {
             respond(exchange, 200,
-                "{\"success\":true,\"data\":{\"userId\":\"not-a-uuid\",\"sessionToken\":\"valid-token\"}}");
+                "{\"success\":true,\"data\":{\"userId\":\"not-a-uuid\",\"sessionToken\":\"" + VALID_TOKEN + "\"}}");
         } else if (body.contains("oversized-")) {
             respond(exchange, 200, "{\"success\":true,\"data\":{\"userId\":\"" + USER_ID + "\",\"email\":\""
                 + "a".repeat(70_000) + "@velode.io\"}}");
         } else if ("/session/revoke".equals(path)) {
             // Identity ends the session; one that still passes the browser by its own sign-out says where.
-            boolean ended = body.contains("valid-token") && !sessionEnded;
+            boolean ended = (body.contains(VALID_TOKEN) || body.contains(VALID_REFRESH)) && !sessionEnded;
             sessionEnded = sessionEnded || ended;
             if (ended && signOutUrl != null) {
                 respond(exchange, 200, "{\"success\":true,\"data\":{\"signOutUrl\":\"" + signOutUrl + "\"}}");
             } else {
                 respond(exchange, 204, "");
             }
+        } else if ("/session/refresh".equals(path)) {
+            refresh(exchange, body);
         } else if ("/connection/rotate".equals(path)) {
             approvedKey = body.replaceAll(".*\"newKey\":\"([^\"]+)\".*", "$1");
             respond(exchange, 204, "");
-        } else if (body.contains("\"appSlug\":\"lista\"") && (body.contains("valid-token") || body.contains("valid-code"))
+        } else if (body.contains("\"appSlug\":\"lista\"") && (body.contains(VALID_TOKEN) || body.contains("valid-code"))
             && !(sessionEnded && "/verify".equals(path))) {
             respond(exchange, 200, "{\"success\":true,\"data\":{\"userId\":\"" + USER_ID + "\",\"email\":\"user@velode.io\","
-                + "\"appSlug\":\"lista\",\"sessionToken\":\"valid-token\",\"expiresAt\":\"" + NOW.plus(Duration.ofDays(1)) + "\"}}");
+                + "\"appSlug\":\"lista\",\"sessionToken\":\"" + VALID_TOKEN + "\",\"expiresAt\":\"" + NOW.plus(Duration.ofDays(1)) + "\"}}");
         } else {
             respond(exchange, 401, "{\"status\":401,\"error\":\"UNAUTHORIZED\",\"message\":\"Invalid or expired token\"}");
         }
@@ -3455,7 +3628,7 @@ class VelodeIdentityTest {
      * mailed code 87654321 and the authenticator code 123456, which also turns the authenticator off.
      */
     private void account(HttpExchange exchange, String step, String body) throws IOException {
-        if (!body.contains("\"token\":\"valid-token\"")) {
+        if (!body.contains("\"token\":\"" + VALID_TOKEN + "\"")) {
             respond(exchange, 401, "{\"status\":401,\"error\":\"INVALID_SESSION\",\"message\":\"The session is not valid\"}");
             return;
         }
@@ -3498,7 +3671,7 @@ class VelodeIdentityTest {
      */
     private void loginFlow(HttpExchange exchange, String step, String body) throws IOException {
         boolean ownFlow = body.contains("\"flowId\":\"" + FLOW_ID + "\",\"flowSecret\":\"" + FLOW_SECRET + "\"");
-        String issued = body.contains("\"code\":\"33333333\"") ? "forged-token" : "valid-token";
+        String issued = body.contains("\"code\":\"33333333\"") ? FORGED_TOKEN : VALID_TOKEN;
         if ((!providerSignIn && step.startsWith("oauth-"))
             || (!keySteps && (step.startsWith("security-key") || step.startsWith("passkey")))
             || (!ssoSteps && step.startsWith("sso"))) {
@@ -3527,7 +3700,7 @@ class VelodeIdentityTest {
                 } else if (body.contains("\"code\":\"hosted-code\"")) {
                     respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"HOSTED_LOGIN\"}}");
                 } else if (body.contains("\"code\":\"done-code\"")) {
-                    respondDone(exchange, "valid-token");
+                    respondDone(exchange, VALID_TOKEN);
                 } else {
                     respond(exchange, 400, "{\"status\":400,\"error\":\"OAUTH_FAILED\",\"message\":\"Not completed\"}");
                 }
@@ -3550,7 +3723,7 @@ class VelodeIdentityTest {
                     respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"HOSTED_LOGIN\"}}");
                 } else if (ownFlow && body.contains("\"code\":\"44444444\"")) {
                     respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"DONE\",\"userId\":\"" + USER_ID
-                        + "\",\"sessionToken\":\"valid-token\"}}");
+                        + "\",\"sessionToken\":\"" + VALID_TOKEN + "\"}}");
                 } else if (ownFlow && (body.contains("\"code\":\"12345678\"") || body.contains("\"code\":\"33333333\""))) {
                     respondDone(exchange, issued);
                 } else {
@@ -3604,9 +3777,9 @@ class VelodeIdentityTest {
         } else if (guarded && !body.contains("\"turnstileToken\":\"solved-token\"")) {
             respond(exchange, 400, "{\"status\":400,\"error\":\"TURNSTILE_REJECTED\",\"message\":\"Solve it\"}");
         } else if (guarded || CREDENTIAL.equals(credential)) {
-            respondDone(exchange, "valid-token");
+            respondDone(exchange, VALID_TOKEN);
         } else if (DISOWNED_CREDENTIAL.equals(credential)) {
-            respondDone(exchange, "forged-token");
+            respondDone(exchange, FORGED_TOKEN);
         } else {
             respond(exchange, 400, "{\"status\":400,\"error\":\"INVALID_CREDENTIAL\",\"message\":\"Not accepted\"}");
         }
@@ -3656,14 +3829,14 @@ class VelodeIdentityTest {
         Object token = sent(body).get("ssoToken");
         if ("sso-start".equals(step) && sharedSignInAnswer != null) {
             respond(exchange, 200, data(sharedSignInAnswer));
-        } else if ("sso-start".equals(step) && underDomain && body.contains("\"token\":\"valid-token\"")) {
+        } else if ("sso-start".equals(step) && underDomain && body.contains("\"token\":\"" + VALID_TOKEN + "\"")) {
             respond(exchange, 200, data("{\"ssoToken\":\"" + SSO_TOKEN + "\",\"expiresAt\":\"" + sharedUntil + "\"}"));
         } else if ("sso-start".equals(step)) {
             respond(exchange, 400, "{\"status\":400,\"error\":\"SSO_UNAVAILABLE\",\"message\":\"Not shared\"}");
         } else if (underDomain && SSO_TOKEN.equals(token)) {
-            respondDone(exchange, "valid-token");
+            respondDone(exchange, VALID_TOKEN);
         } else if (underDomain && DISOWNED_SSO_TOKEN.equals(token)) {
-            respondDone(exchange, "forged-token");
+            respondDone(exchange, FORGED_TOKEN);
         } else if (underDomain && DENIED_SSO_TOKEN.equals(token)) {
             respond(exchange, 403, "{\"status\":403,\"error\":\"ACCESS_DENIED\",\"message\":\"Not admitted\"}");
         } else if (underDomain && LIMITED_SSO_TOKEN.equals(token)) {
@@ -3723,9 +3896,71 @@ class VelodeIdentityTest {
     }
 
     private void respondDone(HttpExchange exchange, String token) throws IOException {
-        respond(exchange, 200, "{\"success\":true,\"data\":{\"next\":\"DONE\",\"userId\":\"" + USER_ID
-            + "\",\"email\":\"user@velode.io\",\"appSlug\":\"lista\",\"sessionToken\":\"" + token
-            + "\",\"expiresAt\":\"" + NOW.plus(Duration.ofDays(1)) + "\"}}");
+        respond(exchange, 200, data("{\"next\":\"DONE\"," + session(token, VALID_REFRESH, NOW) + "}"));
+    }
+
+    /** The fields of a session Identity issued or renewed at a moment, with the tokens it gives. */
+    private static String session(String access, String refresh, Instant at) {
+        return "\"userId\":\"" + USER_ID + "\",\"email\":\"user@velode.io\",\"appSlug\":\"lista\","
+            + "\"accessToken\":\"" + access + "\",\"accessExpiresAt\":\"" + at.plus(Duration.ofMinutes(15)) + "\","
+            + "\"refreshToken\":\"" + refresh + "\",\"refreshExpiresAt\":\"" + at.plus(Duration.ofDays(7)) + "\","
+            + "\"sessionExpiresAt\":\"" + NOW.plus(Duration.ofDays(30)) + "\"";
+    }
+
+    /**
+     * Identity renews the session of the tests with a new pair of tokens, and refuses a session it ended and one of
+     * a user the application no longer admits.
+     */
+    private void refresh(HttpExchange exchange, String body) throws IOException {
+        Object refresh = sent(body).get("refreshToken");
+        if (VALID_REFRESH.equals(refresh) || RENEWED_REFRESH.equals(refresh)) {
+            respond(exchange, 200, data("{" + session(RENEWED_TOKEN, RENEWED_REFRESH, NOW.plus(Duration.ofMinutes(15))) + "}"));
+        } else if (DENIED_REFRESH.equals(refresh)) {
+            respond(exchange, 403, "{\"status\":403,\"error\":\"ACCESS_DENIED\",\"message\":\"Not admitted\"}");
+        } else {
+            respond(exchange, 401, "{\"status\":401,\"error\":\"INVALID_REFRESH_TOKEN\",\"message\":\"Sign in again\"}");
+        }
+    }
+
+    /** Identity publishes the public halves of its signing keys. */
+    private void publishKeys(HttpExchange exchange) throws IOException {
+        keyReads.incrementAndGet();
+        if (outOfReach) {
+            exchange.close();
+            return;
+        }
+        respond(exchange, 200, publishedKeys.toString());
+    }
+
+    private static ECKey generatedKey(String id) {
+        try {
+            return new ECKeyGenerator(Curve.P_256).keyID(id).generate();
+        } catch (JOSEException exception) {
+            throw new IllegalStateException(exception);
+        }
+    }
+
+    /** An access token as Identity signs one for the application of the tests. */
+    private static String accessToken(ECKey key, String userId, String id, Instant expires) {
+        return signed(key, JwtValidator.ACCESS_TOKEN, claims(userId, id, expires).build());
+    }
+
+    private static JWTClaimsSet.Builder claims(String userId, String id, Instant expires) {
+        return new JWTClaimsSet.Builder().issuer(ISSUER).audience("lista").subject(userId)
+            .claim("email", "user@velode.io").claim("org", ORGANIZATION).claim("sid", SESSION_ID)
+            .claim("auth_time", java.util.Date.from(NOW)).issueTime(java.util.Date.from(NOW))
+            .expirationTime(java.util.Date.from(expires)).jwtID(id);
+    }
+
+    private static String signed(ECKey key, com.nimbusds.jose.JOSEObjectType type, JWTClaimsSet claims) {
+        try {
+            SignedJWT jwt = new SignedJWT(
+                new JWSHeader.Builder(JWSAlgorithm.ES256).type(type).keyID(key.getKeyID()).build(), claims);
+            jwt.sign(new ECDSASigner(key));
+            return jwt.serialize();
+        } catch (JOSEException exception) {
+            throw new IllegalStateException(exception);
+        }
     }
 
     private static void await(CountDownLatch latch) {
