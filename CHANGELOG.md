@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `applicationUsers`, `addApplicationUser` and `removeApplicationUser`: an application whose access in Identity is
+  limited to chosen people keeps that list itself.
+
+### Fixed
+
+- Every element of a list in Identity's answers is read, whatever the spacing around the commas: answers are read
+  with a strict JSON parser (Nimbus JOSE+JWT, now a dependency) instead of Spring's basic one, which under Spring
+  Boot 4.1 left an object separated by `", "` as text and dropped it. A JSON body that is not an object, or that has
+  unescaped control characters in a text, is refused.
+
 ## 0.10.0
 
 ### Upgrade Notes

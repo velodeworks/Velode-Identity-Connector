@@ -2665,8 +2665,11 @@ class VelodeIdentityFilterTest {
 
     /** The flow cookie of a provider sign-in started on the page, as the start sets it. */
     private Cookie startedFlow(String returnTo) throws Exception {
-        // Control characters go in as they are, which the connector's lenient JSON parser keeps.
-        String body = "{\"provider\":\"google\",\"returnTo\":\"" + returnTo.replace("\\", "\\\\") + "\"}";
+        // Control characters go in escaped, as JSON has them, and reach the connector as they are.
+        StringBuilder escaped = new StringBuilder();
+        returnTo.chars().forEach(character -> escaped.append(character < 0x20 || character == '\\' || character == '"'
+            ? String.format("\\u%04x", character) : String.valueOf((char) character)));
+        String body = "{\"provider\":\"google\",\"returnTo\":\"" + escaped + "\"}";
         Cookie flow = send(oauthStart(body)).getCookie(FLOW_COOKIE);
         assertThat(flow).as(returnTo).isNotNull();
         return flow;
