@@ -44,16 +44,26 @@ answer, many times what Identity sends, and treats a longer one as Identity bein
 
 ## Browser Sessions
 
-After sign-in the application's session token lives in the `velode_identity_session_token` cookie: `HttpOnly`,
-`Secure`, `SameSite=Lax` and scoped to the application's context path. `currentUser` and `verify` ask Identity and
-trust its confirmation for five seconds (`velode.identity.verification-cache`), so a user who is disabled or loses
-access is refused within that time; set it to `0` to ask on every call. What Identity said is remembered in
-memory, under a digest of the token and never the token itself, and only when Identity answered about the session:
-nothing is remembered when Identity is busy, failing or out of reach.
+After sign-in the session lives in two cookies, `velode_identity_access` and `velode_identity_refresh`: `HttpOnly`,
+`Secure`, `SameSite=Lax`, scoped to the application's context path and kept until the refresh token expires.
 
-Signing out is a `POST` to `/velode-identity/logout`. It makes Identity stop accepting the token, clears the
-application's cookie and what the connector remembered about its session, and leaves the browser at
-`velode.identity.signed-out-page`, a path of the application.
+- The access token is a JWT Identity signs with a P-256 key of the organization. The connector accepts only ES256
+  with `typ: at+jwt`, signed by a key published at the `jwksUri` of Identity's address document (on Identity's host,
+  like `apiUrl`), whose issuer is the one that document names, whose audience includes this application, whose
+  `org` is the configured organization and which has not expired, allowing a minute of clock skew. Tokens of
+  another application, organization or type are refused, as are `none`, symmetric and RSA signatures.
+- Keys are kept in memory and read again every five minutes, and at most once a minute when a token names a key
+  the connector does not know, so a token cannot make it hammer Identity.
+- An access token lasts fifteen minutes and is not revoked: a user who signs out elsewhere, is disabled or loses
+  access is refused at the next renewal, within fifteen minutes. Use `verifyRemotely` where that is too long.
+- The refresh token is used once. The filter renews a session a few minutes before its access token expires,
+  once per refresh token on each replica, and Identity ends the whole session when a used refresh token comes back.
+- While Identity cannot be reached, an access token that expired less than `velode.identity.outage-grace` ago
+  (default one hour, `0` to turn it off) is still accepted, and each such request is logged. A session Identity
+  answered about, ended or refused, is never let in this way.
+
+Signing out is a `POST` to `/velode-identity/logout`. It makes Identity end the session, clears both cookies and
+leaves the browser at `velode.identity.signed-out-page`, a path of the application.
 Any other method answers `405`, because another site can make a browser follow a link with the session cookie.
 A `POST` is refused with `403` when its `Origin` differs from `velode.identity.app-url`, when its `Sec-Fetch-Site`
 names another site, or when it carries neither header, so another site's form cannot sign a user out either.
@@ -122,8 +132,8 @@ a sign-in the organization's applications under it share. It is `HttpOnly`, `Sec
 - Identity shares a sign-in only for a session a few minutes old that came from a sign-in of its own, so a session
   stolen later cannot be turned into a shared sign-in, and a shared sign-in cannot start another.
 - A shared sign-in ends when the session it came from would, three days after the sign-in, and at once when the
-  user signs out of any application that shares it. Other applications' sessions stop being accepted within
-  `velode.identity.verification-cache`.
+  user signs out of any application that shares it. Other applications' sessions stop being renewed at once and
+  are refused when their access token expires, within fifteen minutes.
 - `GET /velode-identity/sso` signs the browser in as the user its own cookie names and redirects only to a path of
   the application or to the sign-in page. A wrong token counts towards the browser's rate limit at Identity.
 

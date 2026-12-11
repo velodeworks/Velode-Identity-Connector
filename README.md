@@ -12,6 +12,8 @@ Identity authenticates users and controls application access; the application ow
 - Sign-in on the application's own page, with its own design, by email code or with the organization's providers
   such as Google. The user's browser never visits Identity: only the application's server talks to it.
 - Two-step verification with an authenticator app, turned on and off from the application's own settings.
+- Sessions checked in the application itself, from access tokens Identity signs, and renewed before they expire;
+  users at work keep working through a short Identity outage.
 - Key rotation and reconnection shared safely between replicas.
 
 Requires Java 21 and Spring Boot 4.x with a servlet stack.

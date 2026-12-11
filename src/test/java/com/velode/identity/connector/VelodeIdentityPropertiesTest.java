@@ -27,32 +27,33 @@ class VelodeIdentityPropertiesTest {
     }
 
     @Test
-    void should_TrustAConfirmationBriefly_when_NothingElseIsConfigured() {
-        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, null, null, null, null, null).verificationCache())
-            .isEqualTo(Duration.ofSeconds(5));
-        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, Duration.ZERO, null, null, null, null, null).verificationCache())
-            .isZero();
-        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, Duration.ofMinutes(1), null, null, null, null, null)
-            .verificationCache()).isEqualTo(Duration.ofMinutes(1));
-    }
-
-    @Test
-    void should_RememberManySessions_when_NothingElseIsConfigured() {
-        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, null, null, null, null, null).verificationCacheSize())
-            .isEqualTo(100_000);
-        assertThat(new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, 7, null, null, null, null).verificationCacheSize())
-            .isEqualTo(7);
-        assertThatThrownBy(() -> new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, 0, null, null, null, null))
-            .isInstanceOf(IllegalStateException.class)
-            .hasMessage("velode.identity.verification-cache-size must be at least 1");
+    void should_RenewThreeMinutesBeforeExpiryAndBridgeAnHourOfOutage_when_NothingElseIsConfigured() {
+        VelodeIdentityProperties defaults =
+            new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, null, null, null, null, null, null);
+        assertThat(defaults.renewBefore()).isEqualTo(Duration.ofMinutes(3));
+        assertThat(defaults.outageGrace()).isEqualTo(Duration.ofHours(1));
+        VelodeIdentityProperties configured = new VelodeIdentityProperties(
+            ORGANIZATION_URL, APP_URL, null, null, Duration.ZERO, Duration.ZERO, null, null, null, null);
+        assertThat(configured.renewBefore()).isZero();
+        assertThat(configured.outageGrace()).isZero();
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"-PT1S", "PT1M1S", "PT1H"})
-    void should_RefuseToStart_when_AConfirmationWouldBeTrustedForTooLong(String kept) {
-        assertThatThrownBy(() -> new VelodeIdentityProperties(ORGANIZATION_URL, APP_URL, null, null, Duration.parse(kept), null, null, null, null, null))
+    @ValueSource(strings = {"-PT1S", "PT10M1S", "PT1H"})
+    void should_RefuseToStart_when_RenewalWouldComeTooEarly(String before) {
+        assertThatThrownBy(() -> new VelodeIdentityProperties(
+            ORGANIZATION_URL, APP_URL, null, null, Duration.parse(before), null, null, null, null, null))
             .isInstanceOf(IllegalStateException.class)
-            .hasMessage("velode.identity.verification-cache must be between 0 and 60 seconds");
+            .hasMessage("velode.identity.renew-before must be between 0 and 10 minutes");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"-PT1S", "PT24H1S", "P7D"})
+    void should_RefuseToStart_when_AnOutageWouldBeBridgedForTooLong(String grace) {
+        assertThatThrownBy(() -> new VelodeIdentityProperties(
+            ORGANIZATION_URL, APP_URL, null, null, null, Duration.parse(grace), null, null, null, null))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("velode.identity.outage-grace must be between 0 and 24 hours");
     }
 
     @ParameterizedTest

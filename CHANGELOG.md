@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.0.0
+
+### Upgrade Notes
+
+- Requires an Identity with JWT sessions: its address document names `issuer` and `jwksUri`, and it serves
+  `/session/refresh`. Against an earlier Identity every step answers `503`. Upgrade Identity first.
+- Every session in use ends at the upgrade: the `velode_identity_session_token` cookie is no longer read, and users
+  sign in again once. A session is now `velode_identity_access` and `velode_identity_refresh`; an application that
+  read the old cookie reads `VelodeIdentity.ACCESS_COOKIE`.
+- `velode.identity.verification-cache` and `velode.identity.verification-cache-size` are gone; remove them. The
+  connector no longer remembers Identity's answers. A user who signs out elsewhere, is disabled or loses access is
+  refused within fifteen minutes, when the access token expires; `verifyRemotely(request)` asks Identity at once.
+- `VelodeIdentity.SESSION_COOKIE` and `forget` are removed. `IdentitySession` has `accessToken`, `accessExpiresAt`,
+  `refreshToken`, `refreshExpiresAt` and `sessionExpiresAt` in place of `token` and `expiresAt`. `signOut` takes the
+  refresh token or the access token.
+
+### Added
+
+- The connector checks access tokens itself (ES256 JWTs signed with the organization's published keys), so
+  `currentUser` asks Identity nothing, and renews sessions in its filter `velode.identity.renew-before` (default
+  `3m`) before the access token expires, once per session on each replica.
+- `velode.identity.outage-grace` (default `1h`): while Identity cannot be reached, a session whose access token
+  expired less than that ago is still let in, with a warning in the log.
+- `verifyRemotely(request)`, which asks Identity about the request's session every time.
+
+- `applicationUsers`, `addApplicationUser` and `removeApplicationUser`: an application whose access in Identity is
+  limited to chosen people keeps that list itself.
+
+### Fixed
+
+- Every element of a list in Identity's answers is read, whatever the spacing around the commas: answers are read
+  with a strict JSON parser (Nimbus JOSE+JWT, now a dependency) instead of Spring's basic one, which under Spring
+  Boot 4.1 left an object separated by `", "` as text and dropped it. A JSON body that is not an object, or that has
+  unescaped control characters in a text, is refused.
+
 ## 0.10.0
 
 ### Upgrade Notes

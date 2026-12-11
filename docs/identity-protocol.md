@@ -15,12 +15,19 @@ GET https://identity.example.com/o/{organizationId}/.well-known/velode-identity
 ```
 
 ```json
-{"success": true, "data": {"organizationId": "…", "apiUrl": "https://identity.example.com/api/organizations/…"}}
+{"success": true, "data": {"organizationId": "…", "apiUrl": "https://identity.example.com/api/organizations/…",
+  "issuer": "https://identity.example.com/o/…", "jwksUri": "https://identity.example.com/o/…/.well-known/jwks.json"}}
 ```
 
 `apiUrl` is the base of every call below. The connector does not deduce it. It believes it only when it is on the
 host of the address it was given and the document names the same organization, since the connection key and
-session tokens travel there; otherwise every step answers `503`. Anything else in the document is ignored. No
+session tokens travel there; otherwise every step answers `503`. `issuer` is what the organization's access tokens
+name in `iss` and must end in `/o/{organizationId}`; `jwksUri` is where their keys are published, on the same host as
+`apiUrl`. A document without them comes from an Identity before JWT sessions and is refused the same way. Anything
+else in the document is ignored.
+
+`jwksUri` answers a plain JSON Web Key Set, `{"keys": [...]}`, read without a key. The connector takes only P-256
+keys for ES256 signatures. No
 browser is ever sent to an address of Identity, so the address may be one only the application's server reaches.
 
 ## Requests And Answers
@@ -80,11 +87,23 @@ accepts it does not lose the connection.
 
 | Call | Body | Answer |
 | --- | --- | --- |
-| `/verify` | `token` | `userId`, `email` while the session is valid and the user may enter the application |
-| `/session/revoke` | `token` | `2xx` once Identity no longer accepts the token |
+| `/session/refresh` | `refreshToken` | a session with a new pair of tokens |
+| `/verify` | `token` (the access token) | `userId`, `email` while the session is valid and the user may enter the application |
+| `/session/revoke` | `token` (the refresh token or the access token) | `2xx` once Identity has ended the session |
 
-`/session/revoke` makes Identity stop accepting the token at once. The connector reads nothing from its answer and
-sends the browser nowhere.
+A session is `userId`, `email`, `appSlug`, `accessToken`, `accessExpiresAt`, `refreshToken`, `refreshExpiresAt` and
+`sessionExpiresAt` (ISO-8601). The access token is a JWT signed with ES256, header `typ: at+jwt` and `kid`, claims
+`iss`, `aud` (the `appSlug`), `sub` (the user id), `email`, `org` (the organization id), `sid` (the session id),
+`auth_time`, `iat`, `exp` (fifteen minutes later) and `jti`. The connector checks it locally and asks `/verify` only
+when the application wants an answer from Identity itself.
+
+`/session/refresh` uses the refresh token once and answers the session with a new pair. It answers
+`401 INVALID_REFRESH_TOKEN` when the session is over, has been revoked or the token was already used, upon which the
+connector drops both cookies; `403 ACCESS_DENIED` or `ORGANIZATION_NOT_ACTIVE` when the user may no longer enter,
+upon which the request has no user. Any other failure, or no answer, is Identity being unavailable.
+
+`/session/revoke` makes Identity end the session at once. The connector reads nothing from its answer and sends the
+browser nowhere.
 
 ## Sign-In On The Application's Own Page
 
@@ -101,12 +120,12 @@ sends the browser nowhere.
 | `/login-flow/passkey` | `flowId`, `flowSecret`, `credential` | `next: DONE` with a session |
 | `/login-flow/oauth-start` | `provider`, `redirectUri`, `turnstileToken`? | `next: OAUTH_REDIRECT`, `flowId`, `flowSecret`, `authorizationUrl` |
 | `/login-flow/oauth-callback` | `flowId`, `flowSecret`, `state`?, `code`?, `error`?, `iss`? | `next: TOTP` or `SECURITY_KEY` with `methods`, or `next: DONE` with a session |
-| `/login-flow/sso-start` | `token`, `ssoDomain` | `ssoToken`, `expiresAt` |
+| `/login-flow/sso-start` | `token` (the access token), `ssoDomain` | `ssoToken`, `expiresAt` |
 | `/login-flow/sso` | `ssoToken`, `ssoDomain` | `next: DONE` with a session |
 
 Every step but `options` also carries `clientAddress`, the browser's address, to which Identity applies its limits
 and lockouts, and `userAgent`, what the browser calls itself (512 characters at most), which Identity records with
-the address. A session is `userId`, `email`, `sessionToken` and `expiresAt` (ISO-8601). `start` answers
+the address. A session is as in [Sessions](#sessions). `start` answers
 `EMAIL_CODE` whether or not the address has an account. `methods` are the second factors the account can give on
 the application's page, `TOTP`, `SECURITY_KEY` or both, and `next` the one to ask for first; an Identity that names
 none offers only the one in `next`. `options` is the JSON text of a WebAuthn
@@ -117,7 +136,7 @@ sign-in. Error codes include `INVALID_CODE`, `TURNSTILE_REJECTED`, `VALIDATION_E
 
 ### Shared Sign-In
 
-With `velode.identity.sso-domain` set, the connector posts the token of a `DONE` session to `sso-start` right after
+With `velode.identity.sso-domain` set, the connector posts the access token of a `DONE` session to `sso-start` right after
 the sign-in. Identity shares only a session fresh from a sign-in of its own, under a domain the application lives
 under and the organization lists, and answers `400 SSO_UNAVAILABLE` otherwise, which the connector ignores: the
 user is signed in to the application all the same. `sso` trades the token the domain's cookie holds for a session
@@ -138,8 +157,7 @@ parameters to `oauth-callback` as they are. A provider that returns with a form 
 with a GET, so that the flow cookie comes with it. Identity uses the flow once, compares the state in constant time, trades
 the code with the provider itself, since it holds the client secret, and applies the same account, lockout,
 second-factor and access rules as its own provider sign-in. `TOTP` keeps the same flow for `/login-flow/totp`. As
-with the other steps, the connector calls `/verify` with a `DONE` session's token before handing it to the
-application.
+with the other steps, the connector checks a `DONE` session's access token before handing it to the application.
 
 `oauth-start` errors include `PROVIDER_UNAVAILABLE`, `INVALID_REDIRECT_URI`, `TURNSTILE_REJECTED`, `LOCKED` and
 `RATE_LIMITED`. `oauth-callback` errors include `NO_FLOW` (an unknown, expired or used flow, or a wrong secret or
@@ -160,8 +178,8 @@ state, without saying which), `OAUTH_CANCELLED`, `OAUTH_FAILED`, `UNKNOWN_EMAIL`
 | `/account/security-keys/register` | `token`, `name`, `credential` | `available`, `keys` |
 | `/account/security-keys/remove` | `token`, `keyId` | `available`, `keys` |
 
-`token` is the user's session in this application, checked as `/verify` checks it (`401 INVALID_SESSION`
-otherwise). Each step also carries `clientAddress` and `userAgent`, as the sign-in steps do. Identity keeps only hashes of a setup's key and mailed code, so the connector keeps the key and sends it
+`token` is the access token of the user's session in this application, checked as `/verify` checks it
+(`401 INVALID_SESSION` otherwise). Each step also carries `clientAddress` and `userAgent`, as the sign-in steps do. Identity keeps only hashes of a setup's key and mailed code, so the connector keeps the key and sends it
 back. Error codes include `INVALID_EMAIL_CODE`, `INVALID_CODE`, `SETUP_EXPIRED`, `ALREADY_ENABLED`, `NOT_ENABLED`,
 `LOCKED`, `RATE_LIMITED` and `MAIL_UNAVAILABLE`.
 
@@ -172,5 +190,20 @@ from a sign-in a short while ago (`403 RECENT_AUTHENTICATION_REQUIRED`). Other e
 `SECURITY_KEYS_UNAVAILABLE`, `INVALID_NAME`, `INVALID_CREDENTIAL`, `ALREADY_REGISTERED`, `TOO_MANY_KEYS`,
 `ADMIN_FACTOR_REQUIRED` and `KEY_NOT_FOUND`.
 
-Before handing a `DONE` session to the application, the connector calls `/verify` with its token and accepts it only
-when Identity names the same user.
+Before handing a `DONE` session to the application, the connector checks its access token as it checks every other
+and accepts it only when it names the same user as the answer.
+
+## The Application's Access List
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `/application/users` | `token` | `users` |
+| `/application/users/add` | `token`, `email` | `users` |
+| `/application/users/remove` | `token`, `email` | `users` |
+
+For an application Identity restricts to assigned users. `token` is the access token of the user who asks, checked as
+`/verify` checks it; the application decides which of its users may change the list. A user is `userId`, `email`,
+`verified` (signed in at least once) and `grantedAt`. Adding an email without an account creates it and mails where
+to sign in; removing keeps the account. Error codes include `USERS_NOT_MANAGED_BY_APPLICATION` (the application
+admits every user of its organization), `CANNOT_REMOVE_SELF`, `VALIDATION_ERROR` and `RATE_LIMITED`.
+
