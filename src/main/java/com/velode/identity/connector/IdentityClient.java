@@ -11,18 +11,16 @@ import java.time.Duration;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
-import org.springframework.boot.json.BasicJsonParser;
+import com.nimbusds.jose.util.JSONObjectUtils;
 import org.springframework.boot.json.JsonParseException;
 
 /**
  * Sends the connector's JSON calls to one organization of Identity.
  */
 class IdentityClient {
-
-    /** Stands for a JSON null while the basic parser reads the text; no answer holds it. */
-    private static final String JSON_NULL = "__velode_identity_json_null__";
 
     private static final String KEY_HEADER = "X-Server-Connection-Key";
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
@@ -37,7 +35,7 @@ class IdentityClient {
 
     private final String organizationUrl;
     /** Read from Identity once and kept: a process that must read it again is restarted. */
-    private volatile String apiUrl;
+    private volatile Discovery discovery;
     // A redirect could carry the connection key to another host, so Identity's answer is taken as it is.
     private final HttpClient http = HttpClient.newBuilder()
         .connectTimeout(TIMEOUT)
@@ -63,11 +61,18 @@ class IdentityClient {
 
     /**
      * Where Identity says the organization's calls go. Identity tells; the connector deduces nothing from the
-     * address it was given. It must be on the host of that address, since session tokens and the connection key
-     * travel there.
+     * address it was given. It must be on the host of that address, since tokens and the connection key travel there.
      */
     private String apiUrl() {
-        String known = apiUrl;
+        return discovery().apiUrl();
+    }
+
+    /**
+     * What Identity says of the organization: where its calls go, who signs its access tokens and where the keys
+     * that check them are published. Read once and kept: a process that must read it again is restarted.
+     */
+    Discovery discovery() {
+        Discovery known = discovery;
         if (known != null) {
             return known;
         }
@@ -77,15 +82,47 @@ class IdentityClient {
             .GET()
             .build());
         String told = response.text("apiUrl");
+        String issuer = response.text("issuer");
+        String jwksUri = response.text("jwksUri");
         String organizationId = organizationUrl.substring(
             organizationUrl.lastIndexOf(ORGANIZATION_SEGMENT) + ORGANIZATION_SEGMENT.length());
         if (response.status() != 200 || !organizationId.equalsIgnoreCase(response.text("organizationId"))
-            || !onIdentityHost(told)) {
+            || !onIdentityHost(told) || !onIdentityHost(jwksUri) || issuer == null
+            || !issuer.toLowerCase(Locale.ROOT).endsWith(ORGANIZATION_SEGMENT + organizationId.toLowerCase(Locale.ROOT))) {
             throw new IdentityUnavailableException("Velode Identity did not say where the organization at "
                 + organizationUrl + " is reached; check velode.identity.url and that Identity is up to date", null);
         }
-        apiUrl = told;
-        return told;
+        Discovery read = new Discovery(told, issuer, jwksUri);
+        discovery = read;
+        return read;
+    }
+
+    /**
+     * The keys Identity signs the organization's access tokens with, as the JSON text of a JWK set. They are public,
+     * so no key goes with the request.
+     */
+    String signingKeys() {
+        String jwksUri = discovery().jwksUri();
+        try {
+            HttpResponse<InputStream> response = http.send(HttpRequest.newBuilder(URI.create(jwksUri))
+                .timeout(TIMEOUT)
+                .header("Accept", "application/json")
+                .GET()
+                .build(), HttpResponse.BodyHandlers.ofInputStream());
+            try (InputStream answer = response.body()) {
+                byte[] bytes = answer.readNBytes(MAX_RESPONSE_BYTES + 1);
+                if (response.statusCode() != 200 || bytes.length > MAX_RESPONSE_BYTES) {
+                    throw new IdentityUnavailableException(
+                        "Velode Identity did not give the keys of the organization at " + organizationUrl, null);
+                }
+                return new String(bytes, StandardCharsets.UTF_8);
+            }
+        } catch (IOException exception) {
+            throw new IdentityUnavailableException("Velode Identity could not be reached", exception);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IdentityUnavailableException("Interrupted while calling Velode Identity", exception);
+        }
     }
 
     /** Whether the address Identity names is on the host this application was given. */
@@ -144,54 +181,36 @@ class IdentityClient {
     }
 
     /**
-     * Reads a JSON object. Spring's basic parser, the one every application has, reads a JSON null as the text
-     * "null", which nobody could tell from that word; here a null field is an absent one, at any depth.
+     * Reads a JSON object strictly, as the standard has it, with the parser that also reads Identity's tokens. A null
+     * field is an absent one, at any depth.
      */
     static Map<String, Object> parse(String text) {
-        Map<String, Object> parsed = new LinkedHashMap<>();
-        new BasicJsonParser().parseMap(nullsMarked(text)).forEach((name, value) -> {
-            if (!JSON_NULL.equals(value)) {
-                parsed.put(name, withoutNulls(value));
-            }
-        });
-        return parsed;
-    }
-
-    /** Outside a text, the letters of null are only ever that literal. */
-    private static String nullsMarked(String json) {
-        StringBuilder marked = new StringBuilder(json.length());
-        boolean inText = false;
-        int index = 0;
-        while (index < json.length()) {
-            char character = json.charAt(index);
-            if (!inText && json.startsWith("null", index)) {
-                marked.append('"').append(JSON_NULL).append('"');
-                index += 4;
-            } else if (inText && character == '\\' && index + 1 < json.length()) {
-                marked.append(character).append(json.charAt(index + 1));
-                index += 2;
-            } else {
-                // A quotation mark opens a text or, not being escaped, closes it.
-                inText = inText != (character == '"');
-                marked.append(character);
-                index++;
-            }
+        if (!text.strip().startsWith("{")) {
+            throw new JsonParseException(new IllegalArgumentException("Not a JSON object"));
         }
-        return marked.toString();
+        Map<String, Object> object;
+        try {
+            object = JSONObjectUtils.parse(text);
+        } catch (java.text.ParseException | RuntimeException exception) {
+            throw new JsonParseException(exception);
+        }
+        @SuppressWarnings("unchecked")
+        Map<String, Object> kept = (Map<String, Object>) withoutNulls(object);
+        return kept;
     }
 
     private static Object withoutNulls(Object value) {
         if (value instanceof Map<?, ?> object) {
             Map<String, Object> kept = new LinkedHashMap<>();
             object.forEach((name, field) -> {
-                if (!JSON_NULL.equals(field)) {
+                if (field != null) {
                     kept.put(String.valueOf(name), withoutNulls(field));
                 }
             });
             return kept;
         }
         if (value instanceof List<?> values) {
-            return values.stream().filter(element -> !JSON_NULL.equals(element)).map(IdentityClient::withoutNulls).toList();
+            return values.stream().filter(java.util.Objects::nonNull).map(IdentityClient::withoutNulls).toList();
         }
         return value;
     }
@@ -233,6 +252,14 @@ class IdentityClient {
             }
         }
         return escaped.toString();
+    }
+
+    /**
+     * @param apiUrl the base of the calls this application makes with its connection key
+     * @param issuer who signs the organization's access tokens, as their {@code iss} names it
+     * @param jwksUri where the keys that check them are published
+     */
+    record Discovery(String apiUrl, String issuer, String jwksUri) {
     }
 
     record Response(int status, Map<String, Object> data) {

@@ -11,7 +11,7 @@
 	</parent>
 	<groupId>com.velode</groupId>
 	<artifactId>identity-spring-boot-starter</artifactId>
-	<version>0.10.0</version>
+	<version>1.0.0</version>
 	<name>velode-identity-connector</name>
 	<description>Connects a Spring Boot application to Velode Identity without managed credentials</description>
 	<url>https://github.com/velodeworks/Velode-Identity-Connector</url>
@@ -56,6 +56,7 @@
 		<maven.compiler.parameters>true</maven.compiler.parameters>
 		<!-- Test-only, through spring-boot-starter-test; GHSA-qv9r-c865-cp47 is fixed in 2.25.5. -->
 		<log4j2.version>2.25.5</log4j2.version>
+		<nimbus-jose-jwt.version>10.9.1</nimbus-jose-jwt.version>
 	</properties>
 	<dependencies>
 		<dependency>
@@ -65,6 +66,12 @@
 		<dependency>
 			<groupId>org.slf4j</groupId>
 			<artifactId>slf4j-api</artifactId>
+		</dependency>
+		<!-- Reads Identity's answers and checks the tokens it signs. -->
+		<dependency>
+			<groupId>com.nimbusds</groupId>
+			<artifactId>nimbus-jose-jwt</artifactId>
+			<version>${nimbus-jose-jwt.version}</version>
 		</dependency>
 		<!-- The application chooses its web stack and where the connection is stored. -->
 		<dependency>

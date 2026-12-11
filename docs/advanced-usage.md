@@ -50,13 +50,14 @@ application's address, valid for one hour. The connector sends it while it asks 
 needs it only for a request it has not seen; a connected application does not use it, so it can be removed then.
 It must be the 43 characters the panel shows, or the application does not start. The connector never logs it.
 
-`velode.identity.verification-cache` is how long the connector trusts Identity's confirmation of a session before
-asking again (default `5s`, at most `1m`). An application checks its user on every request, and without this each
-request would wait for Identity. Within that time a user who signed out in another application, was disabled or lost
-access is still let in; `0` asks Identity on every call. Each replica of the application remembers on its own.
-A session in use is confirmed again during the last second of that time, away from the request, so a user who keeps
-working does not wait for Identity; a confirmation is never trusted for longer than the configured time. A session
-Identity refuses is remembered for the same time.
+`velode.identity.renew-before` is how long before its access token expires a session is renewed (default `3m`, at
+most `10m`). The access token lasts fifteen minutes; the connector's filter renews it on the first request within
+that time, so a user at work never carries an expired one. `0` renews only once it has expired.
+
+`velode.identity.outage-grace` is how long after its access token expired a session is still let in while Identity
+cannot be reached to renew it (default `1h`, at most `24h`; `0` lets nobody in on an expired token). Users at work
+keep working through a short outage, and each request let in this way logs a warning. A session Identity ended or
+refused never gets it.
 
 `velode.identity.login-page` is the path of the application's own sign-in page (default `/login`), where a provider
 sign-in started there returns when it needs the authenticator code or fails; see
@@ -71,18 +72,19 @@ under the same rules.
 It must be the host of `velode.identity.app-url` or a parent domain of it, or the application does not start.
 Unset, the application shares nothing.
 
-`velode.identity.verification-cache-size` is how many sessions a replica remembers at once (default `100000`, about
-a hundred bytes each). When it is full the remembered sessions keep being answered from memory and the others are
-asked about on every call, so set it above the number of users at work on one replica.
-
 ## Sessions In Your Own Code
 
-`VelodeIdentity` also offers `verify` for applications that keep the session token themselves instead of in the
-connector's cookie. `currentUser` and `verify` ask Identity and trust its confirmation for
-`velode.identity.verification-cache`, and a refusal for the same time. `signOut(token)` ends a session at Identity;
-an application that only stops using a token calls `forget(token)` so that it is asked about again at once. Every
-method that asks Identity throws `IdentityUnavailableException` when Identity cannot be reached; the connector's
-own addresses answer `503` in that case.
+A session is two tokens. The access token is a JWT Identity signs (ES256, `typ: at+jwt`) for this application,
+valid for fifteen minutes and kept in the `velode_identity_access` cookie; the connector checks it itself against
+the organization's published keys, so `currentUser` asks Identity nothing. The refresh token, in
+`velode_identity_refresh`, is opaque and is used once: the filter trades it at Identity for a new pair before the
+access token expires, and drops both cookies when Identity answers that the session is over.
+
+`verifyRemotely(request)` asks Identity about the request's session every time, for steps that must notice a
+sign-out or lost access at once; `verify(token)` does the same for an access token the application holds itself.
+`signOut(token)` ends a session at Identity, given its refresh token or its access token. Every method that asks
+Identity throws `IdentityUnavailableException` when Identity cannot be reached; the connector's own addresses answer
+`503` in that case.
 
 ## Your Own Sign-In Page
 
@@ -247,7 +249,7 @@ velode:
   browser there from the routes that need a user, never from the sign-in page itself, so a failed attempt ends on
   the sign-in page.
 - Signing out of any of the applications ends the shared sign-in and the sessions the others got from it. The
-  others notice within `velode.identity.verification-cache`.
+  others notice when their access token expires, within fifteen minutes.
 - A session obtained this way lasts no longer than the sign-in it came from, and counts as old as that sign-in
   where Identity asks for a recent one.
 

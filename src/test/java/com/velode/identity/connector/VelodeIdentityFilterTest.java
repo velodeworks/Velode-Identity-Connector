@@ -7,6 +7,7 @@ import com.velode.identity.connector.VelodeIdentity.IdentityUser;
 import com.velode.identity.connector.VelodeIdentity.LoginFlow;
 import com.velode.identity.connector.VelodeIdentity.LoginOptions;
 import com.velode.identity.connector.VelodeIdentity.LoginStep;
+import com.velode.identity.connector.VelodeIdentity.Renewal;
 import com.velode.identity.connector.VelodeIdentity.OAuthStart;
 import com.velode.identity.connector.VelodeIdentity.SecurityKey;
 import com.velode.identity.connector.VelodeIdentity.SharedSignIn;
@@ -47,6 +48,7 @@ class VelodeIdentityFilterTest {
     private static final String FLOW_COOKIE = "velode_identity_flow";
     private static final String SETUP_COOKIE = "velode_identity_authenticator_setup";
     private static final String SESSION_TOKEN = "session-token";
+    private static final String REFRESH_TOKEN = "refresh-token";
     private static final Duration SESSION_LIFETIME = Duration.ofHours(8);
     private static final LoginFlow FLOW = new LoginFlow(UUID.fromString("0f6d3c52-3b7e-4a51-9a59-6a2f1c3b8d10"),
         "F".repeat(43));
@@ -124,15 +126,87 @@ class VelodeIdentityFilterTest {
         assertThat(identity.oauthCallbacks).isEmpty();
     }
 
+    /** A renewed session goes in the browser before the application answers, which it reaches as usual. */
+    @Test
+    void should_KeepTheRenewedSessionInTheBrowser_when_ItsAccessTokenIsAboutToExpire() throws Exception {
+        identity.renewal = new Renewal(StubIdentity.session(), false);
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/projects");
+        request.setCookies(sessionCookie(), new Cookie(VelodeIdentity.REFRESH_COOKIE, "old-refresh-token"));
+        MockFilterChain chain = new MockFilterChain();
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter.doFilter(request, response, chain);
+
+        assertThat(chain.getRequest()).isSameAs(request);
+        assertThat(identity.renewed).containsExactly(SESSION_TOKEN);
+        int lifetime = (int) SESSION_LIFETIME.toSeconds();
+        for (Cookie kept : List.of(response.getCookie(VelodeIdentity.ACCESS_COOKIE),
+            response.getCookie(VelodeIdentity.REFRESH_COOKIE))) {
+            assertThat(kept.isHttpOnly()).isTrue();
+            assertThat(kept.getSecure()).isTrue();
+            assertThat(kept.getAttribute("SameSite")).isEqualTo("Lax");
+            assertThat(kept.getPath()).isEqualTo("/");
+            assertThat(kept.getMaxAge()).isBetween(lifetime - 5, lifetime);
+        }
+        assertThat(response.getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(SESSION_TOKEN);
+        assertThat(response.getCookie(VelodeIdentity.REFRESH_COOKIE).getValue()).isEqualTo(REFRESH_TOKEN);
+    }
+
+    /** A session Identity no longer renews loses its cookies, so later requests do not ask for it again. */
+    @Test
+    void should_DropTheSessionsCookies_when_IdentityEndedTheSession() throws Exception {
+        identity.renewal = new Renewal(null, true);
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/projects");
+        request.setCookies(new Cookie(VelodeIdentity.REFRESH_COOKIE, "revoked-refresh-token"));
+        MockFilterChain chain = new MockFilterChain();
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter.doFilter(request, response, chain);
+
+        assertThat(chain.getRequest()).isSameAs(request);
+        assertThat(response.getCookie(VelodeIdentity.ACCESS_COOKIE).getMaxAge()).isZero();
+        assertThat(response.getCookie(VelodeIdentity.REFRESH_COOKIE).getMaxAge()).isZero();
+    }
+
+    /** Without Identity's keys nobody can be recognised; the application still gets the request and decides. */
+    @Test
+    void should_LetTheRequestThrough_when_IdentityCannotBeReachedToRenew() throws Exception {
+        identity.renewalOutOfReach = true;
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/projects");
+        request.setCookies(sessionCookie());
+        MockFilterChain chain = new MockFilterChain();
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter.doFilter(request, response, chain);
+
+        assertThat(chain.getRequest()).isSameAs(request);
+        assertThat(response.getCookies()).isEmpty();
+    }
+
+    /** A step on the user's account goes to Identity with a renewed access token, not one about to expire. */
+    @Test
+    void should_RenewTheSessionFirst_when_AnAccountStepIsAsked() throws Exception {
+        identity.renewal = new Renewal(StubIdentity.session(), false);
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/velode-identity/account/second-factor");
+        request.setCookies(sessionCookie());
+
+        MockHttpServletResponse response = send(request);
+
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(identity.renewed).containsExactly(SESSION_TOKEN);
+        assertThat(response.getCookie(VelodeIdentity.REFRESH_COOKIE).getValue()).isEqualTo(REFRESH_TOKEN);
+    }
+
     @Test
     void should_IssueCookiesScriptsCannotReadAndOtherSitesCannotSend() throws Exception {
         Cookie flow = startedFlow("/");
         MockHttpServletResponse signedIn = send(oauthCallback(flow, "done-code"));
-        Cookie session = signedIn.getCookie(VelodeIdentity.SESSION_COOKIE);
+        Cookie session = signedIn.getCookie(VelodeIdentity.ACCESS_COOKIE);
         MockHttpServletResponse signedOut = send(signOut());
 
-        for (Cookie cookie : List.of(session, flow, signedIn.getCookie(FLOW_COOKIE),
-            signedOut.getCookie(VelodeIdentity.SESSION_COOKIE))) {
+        for (Cookie cookie : List.of(session, signedIn.getCookie(VelodeIdentity.REFRESH_COOKIE), flow,
+            signedIn.getCookie(FLOW_COOKIE), signedOut.getCookie(VelodeIdentity.ACCESS_COOKIE),
+            signedOut.getCookie(VelodeIdentity.REFRESH_COOKIE))) {
             assertThat(cookie.isHttpOnly()).as(cookie.getName()).isTrue();
             assertThat(cookie.getSecure()).as(cookie.getName()).isTrue();
             assertThat(cookie.getAttribute("SameSite")).as(cookie.getName()).isEqualTo("Lax");
@@ -140,22 +214,26 @@ class VelodeIdentityFilterTest {
         }
         int lifetime = (int) SESSION_LIFETIME.toSeconds();
         assertThat(session.getMaxAge()).isBetween(lifetime - 5, lifetime);
-        assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
+        assertThat(signedIn.getCookie(VelodeIdentity.REFRESH_COOKIE).getMaxAge()).isBetween(lifetime - 5, lifetime);
+        assertThat(signedOut.getCookie(VelodeIdentity.ACCESS_COOKIE).getMaxAge()).isZero();
+        assertThat(signedOut.getCookie(VelodeIdentity.REFRESH_COOKIE).getMaxAge()).isZero();
     }
 
-    /** Signing out takes effect at once, without waiting for the connector to ask Identity about the session again. */
+    /** Signing out ends the session at Identity with its refresh token, and drops both tokens here at once. */
     @Test
-    void should_StopTrustingTheSession_when_UserSignsOut() throws Exception {
+    void should_EndTheSession_when_UserSignsOut() throws Exception {
         MockHttpServletRequest signOut = signOut();
-        signOut.setCookies(new Cookie("another", "value"), new Cookie(VelodeIdentity.SESSION_COOKIE, SESSION_TOKEN));
+        signOut.setCookies(new Cookie("another", "value"), new Cookie(VelodeIdentity.ACCESS_COOKIE, SESSION_TOKEN),
+            new Cookie(VelodeIdentity.REFRESH_COOKIE, REFRESH_TOKEN));
 
         MockHttpServletResponse home = send(signOut);
 
-        assertThat(identity.signedOut).containsExactly(SESSION_TOKEN);
+        assertThat(identity.signedOut).containsExactly(REFRESH_TOKEN);
+        assertThat(home.getCookie(VelodeIdentity.REFRESH_COOKIE).getMaxAge()).isZero();
         assertThat(home.getStatus()).isEqualTo(303);
         assertThat(home.getHeader("Location")).isEqualTo("/");
         assertThat(home.getHeader("Cache-Control")).isEqualTo("no-store");
-        assertThat(home.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
+        assertThat(home.getCookie(VelodeIdentity.ACCESS_COOKIE).getMaxAge()).isZero();
     }
 
     /**
@@ -176,7 +254,7 @@ class VelodeIdentityFilterTest {
         MockHttpServletRequest signOut = signOut();
         signOut.setRequestURI(contextPath + VelodeIdentityFilter.LOGOUT_PATH);
         signOut.setContextPath(contextPath);
-        signOut.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, SESSION_TOKEN));
+        signOut.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, SESSION_TOKEN));
         MockFilterChain chain = new MockFilterChain();
         MockHttpServletResponse signedOut = new MockHttpServletResponse();
 
@@ -185,7 +263,7 @@ class VelodeIdentityFilterTest {
         assertThat(signedOut.getStatus()).isEqualTo(303);
         assertThat(signedOut.getHeader("Location")).isEqualTo(location);
         assertThat(signedOut.getContentAsString()).isEmpty();
-        Cookie session = signedOut.getCookie(VelodeIdentity.SESSION_COOKIE);
+        Cookie session = signedOut.getCookie(VelodeIdentity.ACCESS_COOKIE);
         assertThat(session.getValue()).isEmpty();
         assertThat(session.getMaxAge()).isZero();
         assertThat(session.getPath()).isEqualTo(contextPath.isEmpty() ? "/" : contextPath);
@@ -200,24 +278,23 @@ class VelodeIdentityFilterTest {
 
         assertThat(signedOut.getStatus()).isEqualTo(303);
         assertThat(signedOut.getHeader("Location")).isEqualTo("/");
-        assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
+        assertThat(signedOut.getCookie(VelodeIdentity.ACCESS_COOKIE).getMaxAge()).isZero();
         assertThat(identity.signedOut).isEmpty();
-        assertThat(identity.forgotten).isEmpty();
     }
 
     @Test
     void should_SignOutHere_when_IdentityCannotBeReached() throws Exception {
         VelodeIdentityFilter configured = new VelodeIdentityFilter(identity, APP_ORIGIN, "/sign-in", "/signed-out");
         MockHttpServletRequest signOut = signOut();
-        signOut.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "unreachable-token"));
+        signOut.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, "unreachable-token"));
         MockHttpServletResponse signedOut = new MockHttpServletResponse();
 
         configured.doFilter(signOut, signedOut, new MockFilterChain());
 
         assertThat(signedOut.getStatus()).isEqualTo(303);
         assertThat(signedOut.getHeader("Location")).isEqualTo("/signed-out");
-        assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
-        assertThat(identity.forgotten).containsExactly("unreachable-token");
+        assertThat(signedOut.getCookie(VelodeIdentity.ACCESS_COOKIE).getMaxAge()).isZero();
+        assertThat(signedOut.getCookie(VelodeIdentity.REFRESH_COOKIE).getMaxAge()).isZero();
         assertThat(identity.signedOut).isEmpty();
     }
 
@@ -228,19 +305,19 @@ class VelodeIdentityFilterTest {
     @Test
     void should_KeepTheSession_when_SignOutIsALinkOrDoesNotSayWhereItCameFrom() throws Exception {
         MockHttpServletRequest link = new MockHttpServletRequest("GET", VelodeIdentityFilter.LOGOUT_PATH);
-        link.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, SESSION_TOKEN));
+        link.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, SESSION_TOKEN));
         MockHttpServletResponse notAllowed = send(link);
 
         assertThat(notAllowed.getStatus()).isEqualTo(405);
         assertThat(notAllowed.getHeader("Allow")).isEqualTo("POST");
-        assertThat(notAllowed.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(notAllowed.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
 
         MockHttpServletRequest unexplained = new MockHttpServletRequest("POST", VelodeIdentityFilter.LOGOUT_PATH);
-        unexplained.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, SESSION_TOKEN));
+        unexplained.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, SESSION_TOKEN));
         MockHttpServletResponse refused = send(unexplained);
 
         assertThat(refused.getStatus()).isEqualTo(403);
-        assertThat(refused.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(refused.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
         assertThat(identity.signedOut).isEmpty();
     }
 
@@ -411,7 +488,7 @@ class VelodeIdentityFilterTest {
 
         MockHttpServletRequest confirm = accountRequest("POST", "authenticator/confirm",
             "{\"emailCode\":\"87654321\",\"code\":\"123456\"}");
-        confirm.setCookies(new jakarta.servlet.http.Cookie(VelodeIdentity.SESSION_COOKIE, SESSION_TOKEN), setupCookie);
+        confirm.setCookies(new jakarta.servlet.http.Cookie(VelodeIdentity.ACCESS_COOKIE, SESSION_TOKEN), setupCookie);
         MockHttpServletResponse confirmed = send(confirm);
 
         assertThat(confirmed.getStatus()).isEqualTo(200);
@@ -461,7 +538,7 @@ class VelodeIdentityFilterTest {
         MockHttpServletRequest request = new MockHttpServletRequest(method, "/velode-identity/account/" + step);
         request.setContentType("application/json");
         request.setContent(body.getBytes(StandardCharsets.UTF_8));
-        request.setCookies(new jakarta.servlet.http.Cookie(VelodeIdentity.SESSION_COOKIE, SESSION_TOKEN));
+        request.setCookies(new jakarta.servlet.http.Cookie(VelodeIdentity.ACCESS_COOKIE, SESSION_TOKEN));
         return request;
     }
 
@@ -518,7 +595,8 @@ class VelodeIdentityFilterTest {
         assertThat(new Connection(key, secret, "lista", Instant.EPOCH).toString())
             .doesNotContain(key, secret).contains("lista");
         assertThat(new LoginFlow(UUID.randomUUID(), secret).toString()).doesNotContain(secret);
-        assertThat(new IdentitySession(user, SESSION_TOKEN, Instant.EPOCH).toString()).doesNotContain(SESSION_TOKEN);
+        assertThat(new IdentitySession(user, SESSION_TOKEN, Instant.EPOCH, REFRESH_TOKEN, Instant.EPOCH, Instant.EPOCH)
+            .toString()).doesNotContain(SESSION_TOKEN, REFRESH_TOKEN);
     }
 
     /**
@@ -610,7 +688,7 @@ class VelodeIdentityFilterTest {
         assertThat(signedIn.getHeader("Location")).isEqualTo("/calendar?view=week");
         assertThat(signedIn.getHeader("Cache-Control")).isEqualTo("no-store");
         assertThat(signedIn.getHeader("Referrer-Policy")).isEqualTo("no-referrer");
-        Cookie session = signedIn.getCookie(VelodeIdentity.SESSION_COOKIE);
+        Cookie session = signedIn.getCookie(VelodeIdentity.ACCESS_COOKIE);
         assertThat(session.getValue()).isEqualTo(SESSION_TOKEN);
         assertThat(session.isHttpOnly()).isTrue();
         assertThat(session.getSecure()).isTrue();
@@ -632,7 +710,7 @@ class VelodeIdentityFilterTest {
 
         MockHttpServletResponse signedIn = send(done);
         assertThat(signedIn.getHeader("Location")).isEqualTo("/lista/calendar");
-        assertThat(signedIn.getCookie(VelodeIdentity.SESSION_COOKIE).getPath()).isEqualTo("/lista");
+        assertThat(signedIn.getCookie(VelodeIdentity.ACCESS_COOKIE).getPath()).isEqualTo("/lista");
         assertThat(signedIn.getCookie(FLOW_COOKIE).getPath()).isEqualTo("/lista");
         assertThat(send(failed).getHeader("Location")).isEqualTo("/lista/sign-in?error=OAUTH_FAILED");
     }
@@ -646,7 +724,7 @@ class VelodeIdentityFilterTest {
 
         assertThat(totp.getStatus()).isEqualTo(303);
         assertThat(totp.getHeader("Location")).isEqualTo("/sign-in?step=totp&returnTo=%2Fcalendar%3Fview%3Dweek");
-        assertThat(totp.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(totp.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
         Cookie kept = totp.getCookie(FLOW_COOKIE);
         assertThat(kept.getValue()).isEqualTo(flow.getValue());
         assertThat(kept.getMaxAge()).isEqualTo(1200);
@@ -658,7 +736,7 @@ class VelodeIdentityFilterTest {
         MockHttpServletResponse done = send(code);
 
         assertThat(done.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
-        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE).getValue()).isEqualTo(SESSION_TOKEN);
+        assertThat(done.getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(SESSION_TOKEN);
         assertThat(done.getCookie(FLOW_COOKIE).getMaxAge()).isZero();
     }
 
@@ -676,7 +754,7 @@ class VelodeIdentityFilterTest {
         assertThat(failed.getHeader("Cache-Control")).isEqualTo("no-store");
         assertThat(failed.getHeader("Referrer-Policy")).isEqualTo("no-referrer");
         assertThat(failed.getCookie(FLOW_COOKIE).getMaxAge()).isZero();
-        assertThat(failed.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(failed.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
     }
 
     @Test
@@ -707,7 +785,7 @@ class VelodeIdentityFilterTest {
             assertThat(refused.getStatus()).isEqualTo(303);
             assertThat(refused.getHeader("Location")).isEqualTo("/sign-in?error=NO_FLOW");
             assertThat(refused.getCookie(FLOW_COOKIE).getMaxAge()).isZero();
-            assertThat(refused.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+            assertThat(refused.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
         }
         assertThat(identity.oauthCallbacks).isEmpty();
     }
@@ -797,7 +875,7 @@ class VelodeIdentityFilterTest {
         assertThat(asked.getContentAsString()).isEqualTo(answer);
         assertThat(json(asked)).doesNotContainKey("options");
         assertThat(asked.getHeader("Cache-Control")).isEqualTo("no-store");
-        assertThat(asked.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(asked.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
         assertKept(asked.getCookie(FLOW_COOKIE), FLOW);
     }
 
@@ -819,7 +897,7 @@ class VelodeIdentityFilterTest {
         assertThat(json(offered)).containsOnlyKeys("next", "options").containsEntry("options", KEY_OPTIONS);
         assertThat(offered.getHeader("Cache-Control")).isEqualTo("no-store");
         assertThat(offered.getHeader("X-Content-Type-Options")).isEqualTo("nosniff");
-        assertThat(offered.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(offered.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
         assertKept(offered.getCookie(FLOW_COOKIE), FLOW);
 
         MockHttpServletResponse wrong = send(flowStep("security-key", "{\"credential\":\"{}\"}", flow));
@@ -875,7 +953,7 @@ class VelodeIdentityFilterTest {
                 .isEqualTo("{\"next\":\"PASSKEY\",\"options\":" + quoted(KEY_OPTIONS) + "}");
             assertThat(json(started)).as(sent).containsOnlyKeys("next", "options").containsEntry("options", KEY_OPTIONS);
             assertThat(started.getHeader("Cache-Control")).as(sent).isEqualTo("no-store");
-            assertThat(started.getCookie(VelodeIdentity.SESSION_COOKIE)).as(sent).isNull();
+            assertThat(started.getCookie(VelodeIdentity.ACCESS_COOKIE)).as(sent).isNull();
             assertKept(started.getCookie(FLOW_COOKIE), PASSKEY_FLOW);
             assertThat(started.getCookie(FLOW_COOKIE).getPath()).as(sent).isEqualTo("/");
         }
@@ -930,7 +1008,7 @@ class VelodeIdentityFilterTest {
         MockHttpServletResponse done = send(answer);
 
         assertThat(done.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
-        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE).getPath()).isEqualTo("/lista");
+        assertThat(done.getCookie(VelodeIdentity.ACCESS_COOKIE).getPath()).isEqualTo("/lista");
         assertThat(done.getCookie(FLOW_COOKIE).getPath()).isEqualTo("/lista");
         assertThat(done.getCookie(FLOW_COOKIE).getMaxAge()).isZero();
     }
@@ -1152,7 +1230,7 @@ class VelodeIdentityFilterTest {
         assertThat(asked.getHeader("Cache-Control")).isEqualTo("no-store");
         assertThat(asked.getHeader("Referrer-Policy")).isEqualTo("no-referrer");
         assertThat(asked.getContentAsString()).isEmpty();
-        assertThat(asked.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(asked.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
         Cookie kept = asked.getCookie(FLOW_COOKIE);
         assertThat(kept.getValue()).isEqualTo(flow.getValue());
         assertThat(kept.getMaxAge()).isEqualTo(1200);
@@ -1215,7 +1293,7 @@ class VelodeIdentityFilterTest {
         assertThat(failed.getStatus()).isEqualTo(303);
         assertThat(failed.getHeader("Location")).isEqualTo("/sign-in?error=LOGIN_FAILED");
         assertThat(failed.getCookie(FLOW_COOKIE).getMaxAge()).isZero();
-        assertThat(failed.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+        assertThat(failed.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
     }
 
     /**
@@ -1229,7 +1307,7 @@ class VelodeIdentityFilterTest {
         MockFilterChain chain = new MockFilterChain();
         MockHttpServletRequest request = new MockHttpServletRequest(method, contextPath + SCRIPT_PATH);
         request.setContextPath(contextPath);
-        request.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, SESSION_TOKEN), flowCookie(FLOW));
+        request.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, SESSION_TOKEN), flowCookie(FLOW));
         MockHttpServletResponse served = new MockHttpServletResponse();
 
         filter.doFilter(request, served, chain);
@@ -1641,7 +1719,7 @@ class VelodeIdentityFilterTest {
         };
         String open = "{" + fields + "\"padding\":\"";
         MockHttpServletRequest request = keysRequest("POST", step, open + "a".repeat(bytes - open.length() - 2) + "\"}");
-        request.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, SESSION_TOKEN),
+        request.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, SESSION_TOKEN),
             new Cookie(SETUP_COOKIE, StubIdentity.SETUP_ID + "." + StubIdentity.MANUAL_KEY));
         assertThat(request.getContentLength()).isEqualTo(bytes);
 
@@ -1763,7 +1841,7 @@ class VelodeIdentityFilterTest {
     void should_DecideNothing_when_AProviderFormComesWithTheFlowCookie() throws Exception {
         Cookie flow = startedFlow("/calendar");
         MockHttpServletRequest form = oauthForm("state", "state-1", "code", "done-code");
-        form.setCookies(flow, new Cookie(VelodeIdentity.SESSION_COOKIE, "stale-token"));
+        form.setCookies(flow, new Cookie(VelodeIdentity.ACCESS_COOKIE, "stale-token"));
 
         MockHttpServletResponse sentBack = send(sharing, form);
 
@@ -1941,7 +2019,7 @@ class VelodeIdentityFilterTest {
         callback.setContextPath("/lista");
         MockHttpServletResponse signedIn = send(callback);
         assertThat(signedIn.getHeader("Location")).isEqualTo("/lista/calendar");
-        assertThat(signedIn.getCookie(VelodeIdentity.SESSION_COOKIE).getPath()).isEqualTo("/lista");
+        assertThat(signedIn.getCookie(VelodeIdentity.ACCESS_COOKIE).getPath()).isEqualTo("/lista");
     }
 
     /**
@@ -1961,7 +2039,7 @@ class VelodeIdentityFilterTest {
         assertThat(done.getContentAsString()).isEqualTo("{\"next\":\"DONE\"}");
         assertSignedIn(done);
         assertShared(done.getCookie(SSO_COOKIE));
-        assertThat(done.getCookies()).hasSize(3);
+        assertThat(done.getCookies()).hasSize(4);
         assertThat(identity.shared).containsExactly(SESSION_TOKEN + " " + BROWSER_ADDRESS + " " + USER_AGENT);
         assertThat(identity.traded).isEmpty();
     }
@@ -1979,7 +2057,7 @@ class VelodeIdentityFilterTest {
         assertThat(signedIn.getHeader("Location")).isEqualTo("/calendar");
         assertSignedIn(signedIn);
         assertShared(signedIn.getCookie(SSO_COOKIE));
-        assertThat(signedIn.getCookies()).hasSize(3);
+        assertThat(signedIn.getCookies()).hasSize(4);
         assertThat(identity.shared).containsExactly(SESSION_TOKEN + " " + BROWSER_ADDRESS + " " + USER_AGENT);
     }
 
@@ -1994,14 +2072,14 @@ class VelodeIdentityFilterTest {
         MockHttpServletRequest signOut = under("/lista", signOut());
 
         for (MockHttpServletResponse signedIn : List.of(send(sharing, code), send(sharing, callback))) {
-            assertThat(signedIn.getCookie(VelodeIdentity.SESSION_COOKIE).getPath()).isEqualTo("/lista");
+            assertThat(signedIn.getCookie(VelodeIdentity.ACCESS_COOKIE).getPath()).isEqualTo("/lista");
             assertThat(signedIn.getCookie(FLOW_COOKIE).getPath()).isEqualTo("/lista");
             assertShared(signedIn.getCookie(SSO_COOKIE));
             assertThat(signedIn.getCookie(SSO_COOKIE).getPath()).isEqualTo("/");
         }
         MockHttpServletResponse signedOut = send(sharing, signOut);
         assertThat(signedOut.getHeader("Location")).isEqualTo("/lista/");
-        assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getPath()).isEqualTo("/lista");
+        assertThat(signedOut.getCookie(VelodeIdentity.ACCESS_COOKIE).getPath()).isEqualTo("/lista");
         assertDropped(signedOut.getCookie(SSO_COOKIE));
     }
 
@@ -2020,8 +2098,8 @@ class VelodeIdentityFilterTest {
         assertThat(shared.isHttpOnly()).isTrue();
         assertThat(shared.getSecure()).isTrue();
         assertThat(shared.getAttribute("SameSite")).isEqualTo("Lax");
-        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isGreaterThan(600);
-        assertThat(done.getCookie(VelodeIdentity.SESSION_COOKIE).getDomain()).isNull();
+        assertThat(done.getCookie(VelodeIdentity.ACCESS_COOKIE).getMaxAge()).isGreaterThan(600);
+        assertThat(done.getCookie(VelodeIdentity.ACCESS_COOKIE).getDomain()).isNull();
         assertThat(done.getHeaders("Set-Cookie")).filteredOn(header -> header.startsWith(SSO_COOKIE + "="))
             .singleElement().asString().contains("Domain=velode.io", "Path=/", "Secure", "HttpOnly", "Max-Age=");
 
@@ -2052,7 +2130,7 @@ class VelodeIdentityFilterTest {
             assertThat(done.getContentAsString()).as(step).isEqualTo("{\"next\":\"DONE\"}");
             assertSignedIn(done);
             assertThat(done.getCookie(SSO_COOKIE)).as(step).isNull();
-            assertThat(done.getCookies()).as(step).hasSize(2);
+            assertThat(done.getCookies()).as(step).hasSize(3);
         }
         MockHttpServletResponse returned = send(sharing, oauthCallback(startedFlow("/calendar"), "done-code"));
         assertThat(returned.getStatus()).isEqualTo(303);
@@ -2074,12 +2152,12 @@ class VelodeIdentityFilterTest {
 
                 assertThat(done.getContentAsString()).as(step).isEqualTo("{\"next\":\"DONE\"}");
                 assertSignedIn(done);
-                assertThat(done.getCookies()).as(step).hasSize(2);
+                assertThat(done.getCookies()).as(step).hasSize(3);
             }
             MockHttpServletResponse returned = send(unshared, oauthCallback(startedFlow("/calendar"), "done-code"));
             assertThat(returned.getHeader("Location")).isEqualTo("/calendar");
             assertSignedIn(returned);
-            assertThat(returned.getCookies()).hasSize(2);
+            assertThat(returned.getCookies()).hasSize(3);
         }
         assertThat(identity.shared).isEmpty();
     }
@@ -2108,7 +2186,7 @@ class VelodeIdentityFilterTest {
 
         assertThat(answers).isNotEmpty().allSatisfy(answer -> {
             assertThat(answer.getCookie(SSO_COOKIE)).isNull();
-            assertThat(answer.getCookie(VelodeIdentity.SESSION_COOKIE)).isNull();
+            assertThat(answer.getCookie(VelodeIdentity.ACCESS_COOKIE)).isNull();
         });
         assertThat(identity.steps).hasSize(8);
         assertThat(identity.shared).isEmpty();
@@ -2172,15 +2250,15 @@ class VelodeIdentityFilterTest {
         assertThat(entered.getHeader("Cache-Control")).isEqualTo("no-store");
         assertThat(entered.getContentAsString()).isEmpty();
         assertSignedIn(entered);
-        assertThat(entered.getCookie(VelodeIdentity.SESSION_COOKIE).getPath()).isEqualTo("/");
+        assertThat(entered.getCookie(VelodeIdentity.ACCESS_COOKIE).getPath()).isEqualTo("/");
         assertThat(entered.getCookie(SSO_COOKIE)).isNull();
-        assertThat(entered.getCookies()).hasSize(2);
+        assertThat(entered.getCookies()).hasSize(3);
         assertThat(identity.traded).containsExactly(SSO_TOKEN + " " + BROWSER_ADDRESS + " " + USER_AGENT);
         assertThat(identity.shared).isEmpty();
 
         // A session that is no longer anybody's does not stand in the way.
         MockHttpServletResponse again = send(sharing, sso("/calendar",
-            new Cookie(VelodeIdentity.SESSION_COOKIE, "ended-token"), sharedCookie()));
+            new Cookie(VelodeIdentity.ACCESS_COOKIE, "ended-token"), sharedCookie()));
         assertThat(again.getHeader("Location")).isEqualTo("/calendar");
         assertSignedIn(again);
         assertThat(identity.traded).hasSize(2);
@@ -2197,7 +2275,7 @@ class VelodeIdentityFilterTest {
         MockHttpServletResponse none = send(sharing, under("/lista", sso("/calendar")));
 
         assertThat(entered.getHeader("Location")).isEqualTo("/lista/calendar");
-        assertThat(entered.getCookie(VelodeIdentity.SESSION_COOKIE).getPath()).isEqualTo("/lista");
+        assertThat(entered.getCookie(VelodeIdentity.ACCESS_COOKIE).getPath()).isEqualTo("/lista");
         assertThat(entered.getCookie(FLOW_COOKIE).getPath()).isEqualTo("/lista");
         assertThat(ended.getHeader("Location")).isEqualTo("/lista/sign-in?returnTo=%2Fcalendar");
         assertDropped(ended.getCookie(SSO_COOKIE));
@@ -2279,7 +2357,7 @@ class VelodeIdentityFilterTest {
         identity.tradeOutOfReach = true;
         MockHttpServletResponse untraded = send(sharing, sso("/calendar", sharedCookie()));
         MockHttpServletResponse unverified = send(sharing, sso("/calendar",
-            new Cookie(VelodeIdentity.SESSION_COOKIE, "unreachable-token"), sharedCookie()));
+            new Cookie(VelodeIdentity.ACCESS_COOKIE, "unreachable-token"), sharedCookie()));
 
         for (MockHttpServletResponse sent : List.of(untraded, unverified)) {
             assertThat(sent.getStatus()).isEqualTo(303);
@@ -2297,7 +2375,7 @@ class VelodeIdentityFilterTest {
             sso("/calendar"),
             sso("/calendar", new Cookie(SSO_COOKIE, "")),
             sso("/calendar", new Cookie("velode_identity_sso", SSO_TOKEN), new Cookie("__Host-velode_identity_sso", SSO_TOKEN)),
-            sso("/calendar", flowCookie(FLOW), new Cookie(VelodeIdentity.SESSION_COOKIE, "ended-token")));
+            sso("/calendar", flowCookie(FLOW), new Cookie(VelodeIdentity.ACCESS_COOKIE, "ended-token")));
         for (MockHttpServletRequest request : requests) {
             MockHttpServletResponse sent = send(sharing, request);
 
@@ -2391,22 +2469,22 @@ class VelodeIdentityFilterTest {
         MockHttpServletRequest signedIn = signOut();
         signedIn.setCookies(sessionCookie(), sharedCookie());
         MockHttpServletRequest unreachable = signOut();
-        unreachable.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "unreachable-token"), sharedCookie());
+        unreachable.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, "unreachable-token"), sharedCookie());
 
         for (MockHttpServletRequest request : List.of(signedIn, unreachable, signOut())) {
             MockHttpServletResponse signedOut = send(sharing, request);
 
             assertThat(signedOut.getStatus()).isEqualTo(303);
             assertThat(signedOut.getHeader("Location")).isEqualTo("/");
-            Cookie session = signedOut.getCookie(VelodeIdentity.SESSION_COOKIE);
+            Cookie session = signedOut.getCookie(VelodeIdentity.ACCESS_COOKIE);
             assertThat(session.getValue()).isEmpty();
             assertThat(session.getMaxAge()).isZero();
             assertThat(session.getDomain()).isNull();
             assertDropped(signedOut.getCookie(SSO_COOKIE));
-            assertThat(signedOut.getCookies()).hasSize(2);
+            assertThat(signedOut.getCookie(VelodeIdentity.REFRESH_COOKIE).getMaxAge()).isZero();
+            assertThat(signedOut.getCookies()).hasSize(3);
         }
         assertThat(identity.signedOut).containsExactly(SESSION_TOKEN);
-        assertThat(identity.forgotten).containsExactly("unreachable-token");
         assertThat(identity.traded).isEmpty();
     }
 
@@ -2434,9 +2512,9 @@ class VelodeIdentityFilterTest {
             MockHttpServletResponse signedOut = send(unshared, signOut);
 
             assertThat(signedOut.getStatus()).isEqualTo(303);
-            assertThat(signedOut.getCookie(VelodeIdentity.SESSION_COOKIE).getMaxAge()).isZero();
+            assertThat(signedOut.getCookie(VelodeIdentity.ACCESS_COOKIE).getMaxAge()).isZero();
             assertThat(signedOut.getCookie(SSO_COOKIE)).isNull();
-            assertThat(signedOut.getCookies()).hasSize(1);
+            assertThat(signedOut.getCookies()).hasSize(2);
         }
     }
 
@@ -2570,7 +2648,7 @@ class VelodeIdentityFilterTest {
 
     /** The cookie of a session of this application that Identity still knows. */
     private static Cookie sessionCookie() {
-        return new Cookie(VelodeIdentity.SESSION_COOKIE, SESSION_TOKEN);
+        return new Cookie(VelodeIdentity.ACCESS_COOKIE, SESSION_TOKEN);
     }
 
     /** The cookie of the domain, holding a shared sign-in Identity still knows. */
@@ -2621,14 +2699,17 @@ class VelodeIdentityFilterTest {
 
     /** The user's session is in its cookie and the flow that led to it is over. */
     private static void assertSignedIn(MockHttpServletResponse done) {
-        Cookie session = done.getCookie(VelodeIdentity.SESSION_COOKIE);
-        assertThat(session).isNotNull();
-        assertThat(session.getValue()).isEqualTo(SESSION_TOKEN);
-        assertThat(session.isHttpOnly()).isTrue();
-        assertThat(session.getSecure()).isTrue();
-        assertThat(session.getAttribute("SameSite")).isEqualTo("Lax");
         int lifetime = (int) SESSION_LIFETIME.toSeconds();
-        assertThat(session.getMaxAge()).isBetween(lifetime - 5, lifetime);
+        for (Cookie session : List.of(done.getCookie(VelodeIdentity.ACCESS_COOKIE),
+            done.getCookie(VelodeIdentity.REFRESH_COOKIE))) {
+            assertThat(session).isNotNull();
+            assertThat(session.isHttpOnly()).isTrue();
+            assertThat(session.getSecure()).isTrue();
+            assertThat(session.getAttribute("SameSite")).isEqualTo("Lax");
+            assertThat(session.getMaxAge()).isBetween(lifetime - 5, lifetime);
+        }
+        assertThat(done.getCookie(VelodeIdentity.ACCESS_COOKIE).getValue()).isEqualTo(SESSION_TOKEN);
+        assertThat(done.getCookie(VelodeIdentity.REFRESH_COOKIE).getValue()).isEqualTo(REFRESH_TOKEN);
         Cookie flow = done.getCookie(FLOW_COOKIE);
         assertThat(flow).isNotNull();
         assertThat(flow.getValue()).isEmpty();
@@ -2665,8 +2746,11 @@ class VelodeIdentityFilterTest {
 
     /** The flow cookie of a provider sign-in started on the page, as the start sets it. */
     private Cookie startedFlow(String returnTo) throws Exception {
-        // Control characters go in as they are, which the connector's lenient JSON parser keeps.
-        String body = "{\"provider\":\"google\",\"returnTo\":\"" + returnTo.replace("\\", "\\\\") + "\"}";
+        // Control characters go in escaped, as JSON has them, and reach the connector as they are.
+        StringBuilder escaped = new StringBuilder();
+        returnTo.chars().forEach(character -> escaped.append(character < 0x20 || character == '\\' || character == '"'
+            ? String.format("\\u%04x", character) : String.valueOf((char) character)));
+        String body = "{\"provider\":\"google\",\"returnTo\":\"" + escaped + "\"}";
         Cookie flow = send(oauthStart(body)).getCookie(FLOW_COOKIE);
         assertThat(flow).as(returnTo).isNotNull();
         return flow;
@@ -2733,7 +2817,11 @@ class VelodeIdentityFilterTest {
         static final String MANUAL_KEY = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 
         private final List<String> confirmed = new ArrayList<>();
-        private final List<String> forgotten = new ArrayList<>();
+        /** The access token of each request whose session the filter asked to renew. */
+        private final List<String> renewed = new ArrayList<>();
+        /** What renewing a request's session keeps; nothing unless a test says. */
+        private Renewal renewal = Renewal.NONE;
+        private boolean renewalOutOfReach;
         private final List<String> signedOut = new ArrayList<>();
         private final List<String> steps = new ArrayList<>();
         private final List<String> oauthStarts = new ArrayList<>();
@@ -2779,9 +2867,14 @@ class VelodeIdentityFilterTest {
                 null, null);
         }
 
+        /** What the filter keeps after renewing a request's session; nothing unless a test says. */
         @Override
-        public void forget(String token) {
-            forgotten.add(token);
+        Renewal renew(jakarta.servlet.http.HttpServletRequest request) {
+            renewed.add(token(request));
+            if (renewalOutOfReach) {
+                throw new IdentityUnavailableException("Velode Identity could not be reached", null);
+            }
+            return renewal;
         }
 
         @Override
@@ -2889,7 +2982,7 @@ class VelodeIdentityFilterTest {
 
         private static boolean signedIn(jakarta.servlet.http.HttpServletRequest request) {
             return request.getCookies() != null && java.util.Arrays.stream(request.getCookies())
-                .anyMatch(cookie -> VelodeIdentity.SESSION_COOKIE.equals(cookie.getName()));
+                .anyMatch(cookie -> VelodeIdentity.ACCESS_COOKIE.equals(cookie.getName()));
         }
 
         @Override
@@ -3019,13 +3112,13 @@ class VelodeIdentityFilterTest {
 
         private static String token(jakarta.servlet.http.HttpServletRequest request) {
             return request.getCookies() == null ? null : java.util.Arrays.stream(request.getCookies())
-                .filter(cookie -> VelodeIdentity.SESSION_COOKIE.equals(cookie.getName()))
+                .filter(cookie -> VelodeIdentity.ACCESS_COOKIE.equals(cookie.getName()))
                 .map(Cookie::getValue).findFirst().orElse(null);
         }
 
         @Override
         public Optional<SharedSignIn> shareSignIn(IdentitySession session, Browser browser) {
-            shared.add(session.token() + " " + described(browser));
+            shared.add(session.accessToken() + " " + described(browser));
             if (sharingOutOfReach) {
                 throw new IdentityUnavailableException("Velode Identity could not be reached", null);
             }
@@ -3051,8 +3144,9 @@ class VelodeIdentityFilterTest {
         }
 
         private static IdentitySession session() {
+            Instant now = Instant.now();
             return new IdentitySession(new IdentityUser(UUID.randomUUID(), "user@velode.io"), SESSION_TOKEN,
-                Instant.now().plus(SESSION_LIFETIME));
+                now.plus(Duration.ofMinutes(15)), REFRESH_TOKEN, now.plus(SESSION_LIFETIME), now.plus(Duration.ofDays(30)));
         }
     }
 }
