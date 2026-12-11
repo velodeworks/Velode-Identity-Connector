@@ -21,7 +21,7 @@ The connector is published to Maven Central. Add it under `<dependencies>` in th
 <dependency>
     <groupId>com.velode</groupId>
     <artifactId>identity-spring-boot-starter</artifactId>
-    <version>0.11.0</version>
+    <version>1.0.0</version>
 </dependency>
 ```
 
@@ -113,14 +113,17 @@ ResponseEntity<VelodeIdentity.IdentityUser> me(HttpServletRequest request) {
 ```
 
 Here `identity` is the injected connector; use Spring MVC's `GetMapping`, Spring's `ResponseEntity` and
-Jakarta's `HttpServletRequest`. Check the user on every request: the connector asks Identity and trusts its answer
-for five seconds, so a busy page does not wait for Identity each time.
+Jakarta's `HttpServletRequest`. Check the user on every request: the connector checks the session's access token
+itself, without asking Identity, and renews the session in the background of a request before the token expires.
+A user who is disabled or loses access is refused within fifteen minutes at most.
 Use `userId` to own application data and keep roles and permissions in the app.
-When Identity cannot be reached, `currentUser` throws `IdentityUnavailableException`; answer `503` so the user can
-try again, rather than treating them as signed out.
+When the connector has never been able to read Identity's signing keys, `currentUser` throws
+`IdentityUnavailableException`; answer `503` so the user can try again, rather than treating them as signed out.
+For a step that must not wait those fifteen minutes, such as a payment, use `verifyRemotely(request)`, which asks
+Identity every time.
 
 Test the sign-in page over HTTPS, then request `/me` in the same browser.
-The connector keeps the session in an `HttpOnly`, `Secure` cookie.
+The connector keeps the session in two `HttpOnly`, `Secure` cookies.
 Before approval, the sign-in steps answer `503`.
 
 To sign out, post a form to `/velode-identity/logout`:
