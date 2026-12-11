@@ -174,3 +174,18 @@ from a sign-in a short while ago (`403 RECENT_AUTHENTICATION_REQUIRED`). Other e
 
 Before handing a `DONE` session to the application, the connector calls `/verify` with its token and accepts it only
 when Identity names the same user.
+
+## The Application's Access List
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `/application/users` | `token` | `users` |
+| `/application/users/add` | `token`, `email` | `users` |
+| `/application/users/remove` | `token`, `email` | `users` |
+
+For an application Identity restricts to assigned users. `token` is the session of the user who asks, checked as
+`/verify` checks it; the application decides which of its users may change the list. A user is `userId`, `email`,
+`verified` (signed in at least once) and `grantedAt`. Adding an email without an account creates it and mails where
+to sign in; removing keeps the account. Error codes include `USERS_NOT_MANAGED_BY_APPLICATION` (the application
+admits every user of its organization), `CANNOT_REMOVE_SELF`, `VALIDATION_ERROR` and `RATE_LIMITED`.
+

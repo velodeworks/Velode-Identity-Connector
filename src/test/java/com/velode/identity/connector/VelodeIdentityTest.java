@@ -357,6 +357,33 @@ class VelodeIdentityTest {
     }
 
     /**
+     * The application's access list is kept through Identity with the session the request carries and the browser
+     * it serves; without a session nothing is asked, and Identity's refusals reach the application as its codes.
+     */
+    @Test
+    void should_KeepTheApplicationsAccessListThroughIdentity() {
+        connect();
+        MockHttpServletRequest signedIn = new MockHttpServletRequest();
+        signedIn.setCookies(new Cookie(VelodeIdentity.SESSION_COOKIE, "valid-token"));
+        signedIn.setRemoteAddr(BROWSER_ADDRESS);
+        int before = requests.size();
+
+        assertThat(velodeIdentity.applicationUsers(new MockHttpServletRequest()).error())
+            .isEqualTo(VelodeIdentity.AccountStep.SIGNED_OUT);
+        assertThat(requests).hasSize(before);
+
+        assertThat(velodeIdentity.applicationUsers(signedIn).users()).containsExactly(new VelodeIdentity.ApplicationUser(
+            SETUP_ID, "new@example.com", false, java.time.Instant.parse("2026-12-11T10:00:00Z")));
+        assertThat(velodeIdentity.addApplicationUser(signedIn, "new@example.com").failed()).isFalse();
+        assertThat(velodeIdentity.removeApplicationUser(signedIn, "owner@example.com").error())
+            .isEqualTo("CANNOT_REMOVE_SELF");
+        assertThat(paths.subList(paths.size() - 3, paths.size()))
+            .containsExactly("/application/users", "/application/users/add", "/application/users/remove");
+        assertThat(lastSentTo("/application/users/add")).contains("\"appSlug\":\"lista\"", "\"token\":\"valid-token\"",
+            "\"email\":\"new@example.com\"", "\"clientAddress\":\"" + BROWSER_ADDRESS + "\"");
+    }
+
+    /**
      * Identity counts wrong codes against the user's browser and records it in its audit trail, so every account
      * step names the address and the user agent of the request it serves, not the application's server.
      */
@@ -3341,6 +3368,18 @@ class VelodeIdentityTest {
             : addresses(ORGANIZATION, host() + "/api/organizations/" + ORGANIZATION, null));
     }
 
+    /** The access list of a restricted application: only the owner's own session reads or changes it. */
+    private void applicationUsers(HttpExchange exchange, String body) throws IOException {
+        if (!body.contains("\"token\":\"valid-token\"")) {
+            respond(exchange, 401, "{\"status\":401,\"error\":\"INVALID_SESSION\",\"message\":\"The session is not valid\"}");
+        } else if (body.contains("\"email\":\"owner@example.com\"")) {
+            respond(exchange, 409, "{\"status\":409,\"error\":\"CANNOT_REMOVE_SELF\",\"message\":\"No\"}");
+        } else {
+            respond(exchange, 200, "{\"success\":true,\"data\":{\"users\":[{\"userId\":\"" + SETUP_ID
+                + "\",\"email\":\"new@example.com\",\"verified\":false,\"grantedAt\":\"2026-12-11T10:00:00Z\"}]}}");
+        }
+    }
+
     private synchronized void answer(HttpExchange exchange) throws IOException {
         if (outOfReach) {
             // The connection ends without an answer, as it does when nothing reaches Identity.
@@ -3382,6 +3421,8 @@ class VelodeIdentityTest {
             loginFlow(exchange, path.substring("/login-flow/".length()), body);
         } else if (path.startsWith("/account/")) {
             account(exchange, path.substring("/account/".length()), body);
+        } else if (path.startsWith("/application/users")) {
+            applicationUsers(exchange, body);
         } else if (body.contains("incomplete-")) {
             respond(exchange, 200,
                 "{\"success\":true,\"data\":{\"userId\":\"not-a-uuid\",\"sessionToken\":\"valid-token\"}}");

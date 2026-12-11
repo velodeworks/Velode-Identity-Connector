@@ -298,6 +298,56 @@ public class VelodeIdentity {
             Boolean.parseBoolean(response.text("available")), List.copyOf(keys), options(response), null);
     }
 
+    /**
+     * The users this application admits, when Identity restricts it to assigned users. Which of its users may read
+     * and change the list is the application's own decision: check it before calling.
+     */
+    public ApplicationUsersStep applicationUsers(HttpServletRequest request) {
+        return applicationUsersStep("/application/users", request, fields());
+    }
+
+    /**
+     * Admits a user to this application by email. Identity creates the account when the organization has none,
+     * and mails the user where to sign in; the first sign-in verifies it.
+     */
+    public ApplicationUsersStep addApplicationUser(HttpServletRequest request, String email) {
+        return applicationUsersStep("/application/users/add", request, fields("email", email));
+    }
+
+    /** Stops admitting a user to this application; the account and its other applications stay. */
+    public ApplicationUsersStep removeApplicationUser(HttpServletRequest request, String email) {
+        return applicationUsersStep("/application/users/remove", request, fields("email", email));
+    }
+
+    private ApplicationUsersStep applicationUsersStep(String path, HttpServletRequest request, Map<String, String> fields) {
+        Optional<String> token = sessionToken(request);
+        if (token.isEmpty()) {
+            return ApplicationUsersStep.failed(AccountStep.SIGNED_OUT);
+        }
+        fields.put("token", token.get());
+        Browser.of(request).describe(fields);
+        Optional<Response> sent = send(path, fields);
+        if (sent.isEmpty()) {
+            return ApplicationUsersStep.failed(LoginStep.NOT_CONNECTED);
+        }
+        Response response = sent.get();
+        if (response.status() != 200) {
+            return ApplicationUsersStep.failed(
+                response.text("error") == null ? AccountStep.ACCOUNT_FAILED : response.text("error"));
+        }
+        List<ApplicationUser> users = new ArrayList<>();
+        for (Map<?, ?> user : response.objects("users")) {
+            try {
+                users.add(new ApplicationUser(
+                    UUID.fromString(String.valueOf(user.get("userId"))), String.valueOf(user.get("email")),
+                    Boolean.parseBoolean(String.valueOf(user.get("verified"))), instant(user.get("grantedAt"))));
+            } catch (IllegalArgumentException exception) {
+                return ApplicationUsersStep.failed(AccountStep.ACCOUNT_FAILED);
+            }
+        }
+        return new ApplicationUsersStep(List.copyOf(users), null);
+    }
+
     /** A moment Identity may leave out. */
     private static Instant instant(Object value) {
         try {
@@ -896,6 +946,33 @@ public class VelodeIdentity {
 
         static SecurityKeysStep failed(String error) {
             return new SecurityKeysStep(false, List.of(), null, error);
+        }
+
+        public boolean failed() {
+            return error != null;
+        }
+    }
+
+    /**
+     * A user this application admits.
+     *
+     * @param verified whether the user has signed in at least once
+     */
+    public record ApplicationUser(UUID userId, String email, boolean verified, Instant grantedAt) {
+    }
+
+    /**
+     * What Identity decided for one step on this application's access list.
+     *
+     * @param users the users admitted after the step, by email
+     * @param error Identity's error code, such as {@code USERS_NOT_MANAGED_BY_APPLICATION} (the application admits
+     *     every user of its organization), {@code CANNOT_REMOVE_SELF}, {@code VALIDATION_ERROR} or
+     *     {@code RATE_LIMITED}, or one of the constants of {@link AccountStep}
+     */
+    public record ApplicationUsersStep(List<ApplicationUser> users, String error) {
+
+        static ApplicationUsersStep failed(String error) {
+            return new ApplicationUsersStep(List.of(), error);
         }
 
         public boolean failed() {
