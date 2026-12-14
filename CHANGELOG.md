@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Your own mails: templates in `velode-identity/mail/{mail}/` (`subject.txt`, `body.html`, `body.txt`) shape the
+  sign-in, registration, account and authenticator mails Identity sends for the application. The connector brings
+  them to Identity each time the application starts, once connected; see
+  [Your Own Mails](docs/advanced-usage.md#your-own-mails). Needs an Identity that takes mail templates; an earlier
+  one keeps sending its own mails.
+
 ## 1.0.0
 
 ### Upgrade Notes

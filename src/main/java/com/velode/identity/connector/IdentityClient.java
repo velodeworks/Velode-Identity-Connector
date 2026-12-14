@@ -48,7 +48,7 @@ class IdentityClient {
     }
 
     /** Returns the HTTP status with the {@code data} object of a success or the fields of an error. */
-    Response post(String path, String key, Map<String, String> body) {
+    Response post(String path, String key, Map<String, ?> body) {
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(apiUrl() + path))
             .timeout(TIMEOUT)
             .header("Content-Type", "application/json")

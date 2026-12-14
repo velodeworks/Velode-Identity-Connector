@@ -62,6 +62,7 @@ since another replica may have replaced the key, and asks to be approved again i
 | --- | --- | --- |
 | `/connection` | `origin`, `name`, `key`, `invitation`? | `status`: `PENDING` with an approval `code`, or `CONNECTED` with `appSlug`; `403` when an invitation is needed |
 | `/connection/rotate` | `newKey` | `204` once the new key replaces the one in the header |
+| `/connection/mail-templates` | `appSlug`, `templates`: `[{type, subject, html, text}]` | `204` once they replace the application's templates; `422 INVALID_MAIL_TEMPLATES` naming every problem, changing nothing |
 
 `invitation` is 43 characters of unpadded base64url that an administrator creates in the panel for the application's
 exact origin. It works once and for one hour. Identity needs it with a key it has not seen and ignores it with one
@@ -82,6 +83,11 @@ connection and `/connection/rotate` never need one.
 The connector calls `/connection` with a new key every ten seconds until an administrator approves it, and replaces the
 key with `/connection/rotate` when it is due. It stores the replacement before sending it, so a crash after Identity
 accepts it does not lose the connection.
+
+Once connected, the connector sends the application's [mail templates](advanced-usage.md#your-own-mails) with
+`/connection/mail-templates`, once in each run: all of them, so that the ones the application no longer has are
+removed, and an empty list when it has none. A `5xx` or an unreachable Identity is retried at the next check; a `422`
+is logged and not sent again until the next run; an Identity without the call (`404`) keeps sending its own mails.
 
 ## Sessions
 
