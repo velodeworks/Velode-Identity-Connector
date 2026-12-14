@@ -6,6 +6,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -32,8 +33,11 @@ class ConnectionManager implements SmartLifecycle {
     private final IdentityClient client;
     private final Clock clock;
     private final SecureRandom random;
+    private final List<Map<String, String>> mailTemplates;
 
     private volatile Connection connection;
+    /** The application Identity last took or refused the mail templates for: they are the same until a restart. */
+    private String mailTemplatesHandedFor;
     private String announcedStatus;
     private ScheduledExecutorService scheduler;
     private int settledChecksSkipped;
@@ -44,7 +48,8 @@ class ConnectionManager implements SmartLifecycle {
         ConnectionStore store,
         IdentityClient client,
         Clock clock,
-        SecureRandom random
+        SecureRandom random,
+        List<Map<String, String>> mailTemplates
     ) {
         this.properties = properties;
         this.name = name;
@@ -52,6 +57,7 @@ class ConnectionManager implements SmartLifecycle {
         this.client = client;
         this.clock = clock;
         this.random = random;
+        this.mailTemplates = List.copyOf(mailTemplates);
     }
 
     @Override
@@ -110,6 +116,35 @@ class ConnectionManager implements SmartLifecycle {
             requestConnection();
         } else if (!connection.rotatedAt().plus(properties.keyRotation()).isAfter(clock.instant())) {
             rotateKey();
+        }
+        handMailTemplates();
+    }
+
+    /**
+     * Once the application is connected, hands Identity every mail template it brings, which replace the ones Identity
+     * held for it. An application that brings none sends nothing, so that one started without its templates does not
+     * remove them; an administrator turns them off in the panel. Each replica hands them once after it starts, and
+     * templates Identity refuses are not sent again before a restart, since they cannot have changed.
+     */
+    private void handMailTemplates() {
+        Connection current = connection;
+        if (mailTemplates.isEmpty() || current.appSlug() == null || current.appSlug().equals(mailTemplatesHandedFor)) {
+            return;
+        }
+        Response response = client.post("/connection/mail-templates", current.key(),
+            Map.of("appSlug", current.appSlug(), "templates", mailTemplates));
+        if (response.status() == 204) {
+            mailTemplatesHandedFor = current.appSlug();
+            LOGGER.info("Velode Identity holds this application's {} mail templates", mailTemplates.size());
+        } else if (response.keyRefused()) {
+            recover(current);
+        } else if (response.status() >= 400 && response.status() < 500) {
+            mailTemplatesHandedFor = current.appSlug();
+            LOGGER.error("Velode Identity refused this application's mail templates ({}): {}", response.status(),
+                response.text("message"));
+        } else {
+            LOGGER.warn("Velode Identity answered {} to this application's mail templates; trying again later",
+                response.status());
         }
     }
 

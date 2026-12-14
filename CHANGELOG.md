@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.0
+
+### Upgrade Notes
+
+- Needs an Identity with mails in several languages and mail templates per language. An earlier Identity ignores the
+  browser's language and the templates' languages, so it refuses one mail brought in several languages.
+
+### Added
+
+- The calls that may send the user a mail carry the browser's `Accept-Language` as `language`, so Identity writes
+  the mail in the user's language. `VelodeIdentity.Browser` has a `language`; `Browser.of(request)` reads it.
+- The application's own mail templates: those in `velode-identity/mail/` on its classpath, in a folder per mail and,
+  optionally, per language, are handed to Identity once each replica is connected. See
+  [Your Own Mails](docs/advanced-usage.md#your-own-mails).
+
 ## 1.0.0
 
 ### Upgrade Notes
