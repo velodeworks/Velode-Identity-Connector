@@ -158,6 +158,8 @@ class VelodeIdentityTest {
     /** The path of each call in {@link #requests}, below the organization's API address. */
     private final List<String> paths = new ArrayList<>();
     private final MemoryStore store = new MemoryStore();
+    /** The mail templates the application brings, which a replica started after this changes hands Identity. */
+    private List<java.util.Map<String, String>> mailTemplates = List.of();
     private final java.util.concurrent.atomic.AtomicInteger discoveries = new java.util.concurrent.atomic.AtomicInteger();
     private volatile String toldAddresses;
     /** What an Identity that still passes the browser by its own sign-out names in its answer to a revocation. */
@@ -169,6 +171,8 @@ class VelodeIdentityTest {
     private volatile String approvedKey;
     private volatile boolean sessionEnded;
     private volatile boolean identityBusy;
+    /** The status Identity answers the application's mail templates with: 204 takes them, 422 refuses them. */
+    private volatile int mailTemplatesStatus = 204;
     /** Whether calls to Identity end without an answer. */
     private volatile boolean outOfReach;
     /** Whether Identity has the login-flow steps of a provider sign-in, as one before them does not. */
@@ -985,6 +989,73 @@ class VelodeIdentityTest {
         verboseAccount.addHeader("User-Agent", "A".repeat(513));
         assertThat(velodeIdentity.secondFactor(verboseAccount).failed()).isFalse();
         assertThat(requests.getLast()).contains("\"userAgent\":\"" + "A".repeat(512) + "\"").doesNotContain("A".repeat(513));
+    }
+
+    /**
+     * Identity writes a mail in the languages of the browser that caused it, so the calls that may send one carry
+     * its Accept-Language, at most 256 characters of it; other calls, and a browser that names none, carry none.
+     */
+    @Test
+    void should_SendTheBrowsersLanguage_when_TheCallMaySendAMail() {
+        connect();
+        String spanish = "es-ES,es;q=0.9,en;q=0.8";
+        MockHttpServletRequest signedIn = new MockHttpServletRequest();
+        signedIn.setCookies(new Cookie(VelodeIdentity.ACCESS_COOKIE, VALID_TOKEN));
+        signedIn.setRemoteAddr(BROWSER_ADDRESS);
+        signedIn.addHeader("Accept-Language", spanish);
+        Browser browser = Browser.of(signedIn);
+        assertThat(browser.language()).isEqualTo(spanish);
+        assertThat(new Browser(BROWSER_ADDRESS, USER_AGENT, "a".repeat(300)).language()).isEqualTo("a".repeat(256));
+
+        LoginFlow flow = velodeIdentity.startLogin("user@velode.io", browser, null).flow();
+        assertThat(lastSentTo("/login-flow/start")).contains("\"language\":\"" + spanish + "\"");
+        velodeIdentity.resendLoginCode(flow, browser, null);
+        assertThat(lastSentTo("/login-flow/resend")).contains("\"language\":\"" + spanish + "\"");
+        velodeIdentity.startAuthenticatorSetup(signedIn);
+        assertThat(lastSentTo("/account/authenticator/setup")).contains("\"language\":\"" + spanish + "\"");
+        velodeIdentity.addApplicationUser(signedIn, "new@example.com");
+        assertThat(lastSentTo("/application/users/add")).contains("\"language\":\"" + spanish + "\"");
+
+        velodeIdentity.securityKeys(signedIn);
+        assertThat(requests.getLast()).doesNotContain("language");
+        for (String none : new String[] {null, "", " "}) {
+            velodeIdentity.startLogin("user@velode.io", new Browser(BROWSER_ADDRESS, USER_AGENT, none), null);
+            assertThat(requests.getLast()).as(String.valueOf(none)).doesNotContain("language");
+        }
+    }
+
+    /**
+     * Once connected, each replica hands Identity the mail templates the application brings, once; an answer
+     * Identity could not give is asked again, a refusal is not, and an application that brings none sends nothing.
+     */
+    @Test
+    void should_HandIdentityTheApplicationsMailTemplatesOnce_when_Connected() {
+        mailTemplates = List.of(Map.of("type", "application-login", "language", "es",
+            "subject", "Tu código \"{{code}}\"", "html", "<p>{{code}}</p>", "text", "{{code}}"));
+        connections = manager();
+        connections.maintain();
+        assertThat(paths).doesNotContain("/connection/mail-templates");
+
+        approve();
+        identityBusy = true;
+        connections.maintain();
+        identityBusy = false;
+        connections.maintain();
+        connections.maintain();
+        assertThat(paths).filteredOn("/connection/mail-templates"::equals).hasSize(2);
+        assertThat(lastSentTo("/connection/mail-templates")).contains("\"appSlug\":\"lista\"", "\"templates\":[{",
+            "\"type\":\"application-login\"", "\"language\":\"es\"", "\"subject\":\"Tu código \\\"{{code}}\\\"\"",
+            "\"html\":\"<p>{{code}}</p>\"", "\"text\":\"{{code}}\"");
+
+        mailTemplatesStatus = 422;
+        ConnectionManager refused = manager();
+        refused.maintain();
+        refused.maintain();
+        assertThat(paths).filteredOn("/connection/mail-templates"::equals).hasSize(3);
+
+        mailTemplates = List.of();
+        manager().maintain();
+        assertThat(paths).filteredOn("/connection/mail-templates"::equals).hasSize(3);
     }
 
     /**
@@ -3519,7 +3590,7 @@ class VelodeIdentityTest {
     /** A replica of the application started with the given invitation, or with none. */
     private ConnectionManager startedWith(String invitation) {
         return new ConnectionManager(properties(invitation), "Lista \"beta\"", store,
-            new IdentityClient(properties().url()), clock, new SecureRandom());
+            new IdentityClient(properties().url()), clock, new SecureRandom(), mailTemplates);
     }
 
     private VelodeIdentityProperties properties() {
@@ -3588,6 +3659,9 @@ class VelodeIdentityTest {
             respond(exchange, 401, "{\"status\":401,\"error\":\"INVALID_CONNECTION_KEY\",\"message\":\"Invalid server connection key\"}");
         } else if (identityBusy) {
             respond(exchange, 503, "{\"status\":503,\"error\":\"VERIFICATION_BUSY\",\"message\":\"Try again\"}");
+        } else if ("/connection/mail-templates".equals(path)) {
+            respond(exchange, mailTemplatesStatus, mailTemplatesStatus == 204 ? "" : "{\"status\":422,"
+                + "\"error\":\"INVALID_MAIL_TEMPLATES\",\"message\":\"application-login (es): {{code}} is missing\"}");
         } else if (path.startsWith("/login-flow/")) {
             loginFlow(exchange, path.substring("/login-flow/".length()), body);
         } else if (path.startsWith("/account/")) {

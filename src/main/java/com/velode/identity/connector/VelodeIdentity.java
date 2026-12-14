@@ -377,7 +377,7 @@ public class VelodeIdentity {
             return ApplicationUsersStep.failed(AccountStep.SIGNED_OUT);
         }
         fields.put("token", token.get());
-        Browser.of(request).describe(fields);
+        Browser.of(request).describeReader(fields);
         Optional<Response> sent = send(path, fields);
         if (sent.isEmpty()) {
             return ApplicationUsersStep.failed(LoginStep.NOT_CONNECTED);
@@ -415,7 +415,7 @@ public class VelodeIdentity {
             return AccountStep.failed(AccountStep.SIGNED_OUT);
         }
         fields.put("token", token.get());
-        Browser.of(request).describe(fields);
+        Browser.of(request).describeReader(fields);
         Optional<Response> sent = send(path, fields);
         if (sent.isEmpty()) {
             return AccountStep.failed(LoginStep.NOT_CONNECTED);
@@ -605,13 +605,13 @@ public class VelodeIdentity {
      * @param turnstileToken token solved on this page when {@link #loginOptions()} names a site key, otherwise null
      */
     public LoginStep startLogin(String email, Browser browser, String turnstileToken) {
-        return loginStep("/login-flow/start", null, browser.describe(fields(
+        return loginStep("/login-flow/start", null, browser.describeReader(fields(
             "email", email, "turnstileToken", turnstileToken)));
     }
 
     /** Emails a fresh code for a started flow; Identity applies its cooldown and resend limit. */
     public LoginStep resendLoginCode(LoginFlow flow, Browser browser, String turnstileToken) {
-        return loginStep("/login-flow/resend", flow, browser.describe(fields("turnstileToken", turnstileToken)));
+        return loginStep("/login-flow/resend", flow, browser.describeReader(fields("turnstileToken", turnstileToken)));
     }
 
     /** Submits the emailed code; answers {@code TOTP} when the account has a second factor, otherwise {@code DONE}. */
@@ -794,19 +794,29 @@ public class VelodeIdentity {
 
     /**
      * The browser a request serves, as Identity counts and records it: its limits and lockouts follow the address,
-     * and its audit trail names both.
+     * and its audit trail names both. The mails it causes are written in the languages it accepts.
      *
      * @param address IP address of the browser
      * @param userAgent what the browser calls itself, or null
+     * @param language the browser's Accept-Language, or null
      */
-    public record Browser(String address, String userAgent) {
+    public record Browser(String address, String userAgent, String language) {
 
         private static final int MAX_USER_AGENT_LENGTH = 512;
+        private static final int MAX_LANGUAGE_LENGTH = 256;
 
         public Browser {
             if (userAgent != null && userAgent.length() > MAX_USER_AGENT_LENGTH) {
                 userAgent = userAgent.substring(0, MAX_USER_AGENT_LENGTH);
             }
+            if (language != null && language.length() > MAX_LANGUAGE_LENGTH) {
+                language = language.substring(0, MAX_LANGUAGE_LENGTH);
+            }
+        }
+
+        /** A browser whose language is not known: Identity writes the mails it causes in Spanish. */
+        public Browser(String address, String userAgent) {
+            this(address, userAgent, null);
         }
 
         /**
@@ -814,7 +824,8 @@ public class VelodeIdentity {
          * takes it from the proxy's headers, as {@code server.forward-headers-strategy} makes it do.
          */
         public static Browser of(HttpServletRequest request) {
-            return new Browser(request.getRemoteAddr(), request.getHeader("User-Agent"));
+            return new Browser(request.getRemoteAddr(), request.getHeader("User-Agent"),
+                request.getHeader("Accept-Language"));
         }
 
         private Map<String, String> describe(Map<String, String> fields) {
@@ -823,6 +834,15 @@ public class VelodeIdentity {
             }
             if (userAgent != null && !userAgent.isBlank()) {
                 fields.put("userAgent", userAgent);
+            }
+            return fields;
+        }
+
+        /** The same, with the language of the mail the call may cause; only those calls take it. */
+        private Map<String, String> describeReader(Map<String, String> fields) {
+            describe(fields);
+            if (language != null && !language.isBlank()) {
+                fields.put("language", language);
             }
             return fields;
         }
