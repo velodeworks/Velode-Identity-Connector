@@ -62,6 +62,7 @@ since another replica may have replaced the key, and asks to be approved again i
 | --- | --- | --- |
 | `/connection` | `origin`, `name`, `key`, `invitation`? | `status`: `PENDING` with an approval `code`, or `CONNECTED` with `appSlug`; `403` when an invitation is needed |
 | `/connection/rotate` | `newKey` | `204` once the new key replaces the one in the header |
+| `/connection/mail-templates` | `templates`: `[{type, language?, subject, html, text}]` | `204`; `422 INVALID_MAIL_TEMPLATES` naming every problem |
 
 `invitation` is 43 characters of unpadded base64url that an administrator creates in the panel for the application's
 exact origin. It works once and for one hour. Identity needs it with a key it has not seen and ignores it with one
@@ -82,6 +83,10 @@ connection and `/connection/rotate` never need one.
 The connector calls `/connection` with a new key every ten seconds until an administrator approves it, and replaces the
 key with `/connection/rotate` when it is due. It stores the replacement before sending it, so a crash after Identity
 accepts it does not lose the connection.
+
+Once connected, each replica sends the application's mail templates with `/connection/mail-templates`, once after it
+starts, when the application brings any. They replace the templates Identity held for the application. A `5xx` or an
+unreachable Identity is retried on the next check; a refusal is logged and not sent again before a restart.
 
 ## Sessions
 
@@ -192,6 +197,13 @@ from a sign-in a short while ago (`403 RECENT_AUTHENTICATION_REQUIRED`). Other e
 
 Before handing a `DONE` session to the application, the connector checks its access token as it checks every other
 and accepts it only when it names the same user as the answer.
+
+## The Reader's Language
+
+The calls that may send the user a mail, `/login-flow/start`, `/login-flow/resend`, `/account/second-factor`,
+`/account/authenticator/...` and `/application/users/...`, carry `language`: the browser's `Accept-Language`, at most 256 characters, left out when the
+browser sends none. Identity writes the mail in the first of those languages it or the application's templates have,
+else in Spanish. Other calls do not send it.
 
 ## The Application's Access List
 

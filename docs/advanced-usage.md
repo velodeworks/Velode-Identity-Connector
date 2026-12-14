@@ -334,3 +334,40 @@ up to 32 KB. Other failures: `SECURITY_KEYS_UNAVAILABLE`, `INVALID_NAME` or `INV
 of Identity itself must keep a factor that works on Identity's own pages), and those of the steps above.
 `VelodeIdentity` offers `securityKeys`, `securityKeyRegistrationOptions`, `registerSecurityKey` and
 `removeSecurityKey`.
+
+## Your Own Mails
+
+Identity writes the mails your users receive (the sign-in code, the code to create an account, the notice that an
+account was created for them and the code that confirms an authenticator) in Spanish or English, following the
+language of the user's browser, which the connector passes along, and in Spanish when it prefers neither. To send them in your own design or in more
+languages, put templates in `src/main/resources/velode-identity/mail/`: a folder per mail, optionally inside a folder
+per language, each with `subject.txt`, `body.html` and `body.txt`.
+
+```text
+velode-identity/mail/
+  es/application-login/subject.txt   body.html   body.txt
+  es/registration/...
+  en/application-login/...
+  account-created/...                 (no language folder: for readers of any language)
+```
+
+| Folder | Mail | Must show | May also use |
+| --- | --- | --- | --- |
+| `application-login` | sign-in code | `{{code}}` | `{{codeTtl}}`, `{{codeTtlMinutes}}`, `{{applicationName}}`, `{{organizationName}}` |
+| `registration` | code to create an account | `{{code}}` | the same |
+| `authenticator-confirmation` | code that turns an authenticator on | `{{code}}` | the same |
+| `account-created` | an account was created for the user | `{{applicationUrl}}` | `{{applicationName}}`, `{{organizationName}}` |
+
+The language folder is a primary language subtag such as `es` or `fr`. For each mail, Identity uses the template in
+the first language the user's browser prefers, then one without a language, then one in the language Identity would
+write its own mail in; otherwise its own mail. `{{codeTtl}}` reads like "10 minutes" in the template's language when
+that is English or Spanish, else in the reader's; `{{codeTtlMinutes}}` is the bare number. Templates replace
+`{{variables}}` and nothing else, and values are HTML-escaped in `body.html`. Both parts must show the required
+variable; a subject is one line of up to 200 characters, `body.html` up to 100 KiB and `body.txt` up to 20 KiB, and
+an application brings at most 40 templates.
+
+The templates are read when the application starts; an unknown file or a template missing a part stops it. Each
+replica hands them to Identity once it is connected, replacing those Identity held for the application; Identity
+refuses them all if one is wrong, and the log says why. An application started without templates sends nothing, so
+removing every template leaves the last ones in Identity: an administrator turns them off in the panel's mail
+settings, where they can also be copied as the organization's default.
