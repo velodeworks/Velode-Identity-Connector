@@ -226,6 +226,41 @@ application's own origin. With Spring Security, permit `GET /velode-identity/oau
 lives, is already excluded or sends the CSRF header. `VelodeIdentity` offers `startOAuthLogin` and
 `completeOAuthLogin`, and `LoginOptions.providers()`, for applications that keep the flow themselves.
 
+## Your Own Mails
+
+Identity mails your users a sign-in code (`application-login`), a code that creates their account
+(`registration`), where to sign in once you add them (`account-created`) and a code that confirms an authenticator
+app (`authenticator-confirmation`). Each can look like your application: put its template in your resources, one
+folder per mail, and the connector brings them to Identity every time the application starts.
+
+```text
+src/main/resources/velode-identity/mail/
+  application-login/
+    subject.txt   Your {{applicationName}} code: {{code}}
+    body.html     the HTML mail
+    body.txt      the plain-text mail, which mail programs show without HTML
+  account-created/
+    ...
+```
+
+A template fills these `{{variables}}`, and nothing else runs in it:
+
+| Mail | Variables | Must show, in both bodies |
+| --- | --- | --- |
+| `application-login`, `registration`, `authenticator-confirmation` | `code`, `codeTtl`, `codeTtlMinutes`, `applicationName`, `organizationName` | `{{code}}` |
+| `account-created` | `applicationName`, `applicationUrl`, `organizationName` | `{{applicationUrl}}` |
+
+`codeTtl` reads as in Identity's own mails, in English (`10 minutes`); a template in another language writes
+`{{codeTtlMinutes}}`, the bare number of whole minutes, in its own words. Values are HTML-escaped in `body.html`. The subject is one line of up to 200 characters; `body.html` may have
+100 KiB and `body.txt` 20 KiB. Style the HTML inline, as mail programs expect, and load images from an `https://`
+address. If any template breaks a rule, Identity keeps the ones it had and the connector logs every problem at
+start-up, such as `registration: the HTML part must show {{code}}`.
+
+Your templates shape your application's mails only. In the Identity panel, under Settings → Mail, an administrator
+sees them, previews them, turns one off, or makes one the organization's default for applications that bring none.
+A mail uses your template, else the organization's default, else Identity's own. Delete a folder and that mail goes
+back to the default when the application next starts.
+
 ## One Sign-In For Applications Under One Domain
 
 Applications of one organization that live under one domain, such as `shop.example.com` and `office.example.com`,

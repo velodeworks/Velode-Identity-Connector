@@ -6,6 +6,7 @@ import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.util.HexFormat;
+import java.util.Objects;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -16,7 +17,9 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
+import org.springframework.core.io.ResourceLoader;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.util.ClassUtils;
 
 /**
  * Connects the application to Velode Identity as soon as {@code velode.identity.url} is set.
@@ -38,12 +41,14 @@ public class VelodeIdentityAutoConfiguration {
         VelodeIdentityProperties properties,
         ConnectionStore store,
         IdentityClient client,
-        Environment environment
+        Environment environment,
+        ResourceLoader resourceLoader
     ) {
         String name = properties.name() != null
             ? properties.name()
             : environment.getProperty("spring.application.name", DEFAULT_NAME);
-        return new ConnectionManager(properties, name, store, client, Clock.systemUTC(), new SecureRandom());
+        return new ConnectionManager(properties, name, store, client, Clock.systemUTC(), new SecureRandom(),
+            Objects.requireNonNullElseGet(resourceLoader.getClassLoader(), ClassUtils::getDefaultClassLoader));
     }
 
     @Bean

@@ -18,7 +18,8 @@ import org.springframework.context.SmartLifecycle;
 
 /**
  * Owns the application's connection to Identity: creates its key, asks to be approved, notices the decision,
- * replaces the key periodically and asks again when an administrator disconnects the application.
+ * replaces the key periodically and asks again when an administrator disconnects the application. Once connected,
+ * it brings Identity the application's mail templates, once in each run of the application.
  */
 class ConnectionManager implements SmartLifecycle {
 
@@ -32,8 +33,11 @@ class ConnectionManager implements SmartLifecycle {
     private final IdentityClient client;
     private final Clock clock;
     private final SecureRandom random;
+    private final ClassLoader resources;
 
     private volatile Connection connection;
+    /** Whether Identity has the mail templates of this run; a failed call leaves them to the next check. */
+    private boolean mailTemplatesSent;
     private String announcedStatus;
     private ScheduledExecutorService scheduler;
     private int settledChecksSkipped;
@@ -44,7 +48,8 @@ class ConnectionManager implements SmartLifecycle {
         ConnectionStore store,
         IdentityClient client,
         Clock clock,
-        SecureRandom random
+        SecureRandom random,
+        ClassLoader resources
     ) {
         this.properties = properties;
         this.name = name;
@@ -52,6 +57,7 @@ class ConnectionManager implements SmartLifecycle {
         this.client = client;
         this.clock = clock;
         this.random = random;
+        this.resources = resources;
     }
 
     @Override
@@ -111,6 +117,9 @@ class ConnectionManager implements SmartLifecycle {
         } else if (!connection.rotatedAt().plus(properties.keyRotation()).isAfter(clock.instant())) {
             rotateKey();
         }
+        if (!mailTemplatesSent && connection.appSlug() != null) {
+            sendMailTemplates();
+        }
     }
 
     /**
@@ -129,6 +138,7 @@ class ConnectionManager implements SmartLifecycle {
             LOGGER.warn("Velode Identity no longer accepts this application's connection; asking to connect again");
             if (save(stored, new Connection(newKey(), null, null, clock.instant()))) {
                 announcedStatus = null;
+                mailTemplatesSent = false;
             }
         }
     }
@@ -202,6 +212,35 @@ class ConnectionManager implements SmartLifecycle {
         } else {
             throw new IdentityUnavailableException(
                 "Velode Identity answered " + response.status() + " to a key replacement", null);
+        }
+    }
+
+    /**
+     * Sends every mail template of the application, so that the ones it no longer has are removed too. Templates
+     * Identity cannot use are reported here and change nothing there; the application runs on with the mails it had.
+     */
+    private void sendMailTemplates() {
+        Connection current = connection;
+        Map<String, Object> request = new LinkedHashMap<>();
+        request.put("appSlug", current.appSlug());
+        request.put("templates", MailTemplates.read(resources));
+        Response response = client.post("/connection/mail-templates", current.key(), request);
+        if (response.keyRefused()) {
+            recover(current);
+            return;
+        }
+        if (response.status() >= 500) {
+            throw new IdentityUnavailableException(
+                "Velode Identity answered " + response.status() + " to the mail templates", null);
+        }
+        mailTemplatesSent = true;
+        if (response.status() == 422) {
+            LOGGER.warn("Velode Identity did not take the mail templates in {}: {}", MailTemplates.FOLDER,
+                response.text("message"));
+        } else if (response.status() == 404) {
+            LOGGER.info("This Velode Identity does not take mail templates yet; its own mails are sent");
+        } else if (response.status() != 204) {
+            LOGGER.warn("Velode Identity did not take the mail templates ({})", response.status());
         }
     }
 

@@ -202,6 +202,10 @@ class VelodeIdentityTest {
     private final java.util.concurrent.atomic.AtomicInteger keyReads = new java.util.concurrent.atomic.AtomicInteger();
     private volatile CountDownLatch verificationArrived;
     private volatile CountDownLatch holdVerification;
+    /** Where the application keeps its resources; by default it has no mail templates. */
+    private ClassLoader resources = new java.net.URLClassLoader(new java.net.URL[0], null);
+    /** How Identity answers the mail templates it is brought. */
+    private volatile int mailTemplatesStatus = 204;
     private HttpServer identity;
     private MutableClock clock;
     private ConnectionManager connections;
@@ -596,12 +600,66 @@ class VelodeIdentityTest {
         approve();
         connections.maintain();
 
-        assertThat(paths).containsExactly("/connection", "/connection");
-        assertThat(requests).allSatisfy(body -> {
+        // The two requests to connect; the mail templates follow once connected.
+        assertThat(paths).containsExactly("/connection", "/connection", "/connection/mail-templates");
+        assertThat(requests.subList(0, 2)).allSatisfy(body -> {
             assertThat(body).doesNotContainIgnoringCase("callback");
             assertThat(java.util.regex.Pattern.compile("\"([A-Za-z]+)\":").matcher(body).results()
                 .map(field -> field.group(1))).containsExactly("origin", "name", "key", "invitation");
         });
+    }
+
+    /**
+     * Once connected, the connector brings Identity every mail template the application has, once in each run: the
+     * mails with a folder, each file as written but the subject's line break, and a missing file empty.
+     */
+    @Test
+    void should_BringTheApplicationsMailTemplatesOnceConnected(@org.junit.jupiter.api.io.TempDir java.nio.file.Path folder)
+        throws IOException {
+        java.nio.file.Path login = java.nio.file.Files.createDirectories(folder.resolve("velode-identity/mail/application-login"));
+        java.nio.file.Files.writeString(login.resolve("subject.txt"), "Your {{applicationName}} code\n");
+        java.nio.file.Files.writeString(login.resolve("body.html"), "<p>Código \"{{code}}\"</p>\n");
+        java.nio.file.Files.writeString(login.resolve("body.txt"), "Code {{code}}\n");
+        java.nio.file.Path account = java.nio.file.Files.createDirectories(folder.resolve("velode-identity/mail/account-created"));
+        java.nio.file.Files.writeString(account.resolve("body.html"), "<a href=\"{{applicationUrl}}\">Go</a>");
+        resources = new java.net.URLClassLoader(new java.net.URL[] {folder.toUri().toURL()}, null);
+        connections = manager();
+
+        connections.maintain();
+        assertThat(paths).containsExactly("/connection");
+        approve();
+        connections.maintain();
+        connections.maintain();
+
+        assertThat(paths).containsExactly("/connection", "/connection", "/connection/mail-templates");
+        assertThat(requests.getLast()).isEqualTo("{\"appSlug\":\"lista\",\"templates\":["
+            + "{\"type\":\"application-login\",\"subject\":\"Your {{applicationName}} code\","
+            + "\"html\":\"<p>Código \\\"{{code}}\\\"</p>\\u000a\",\"text\":\"Code {{code}}\\u000a\"},"
+            + "{\"type\":\"account-created\",\"subject\":\"\",\"html\":\"<a href=\\\"{{applicationUrl}}\\\">Go</a>\","
+            + "\"text\":\"\"}]}");
+
+        // Another run brings them again; an application without templates brings none, which removes its old ones.
+        resources = new java.net.URLClassLoader(new java.net.URL[0], null);
+        manager().maintain();
+        assertThat(paths).last().isEqualTo("/connection/mail-templates");
+        assertThat(requests.getLast()).isEqualTo("{\"appSlug\":\"lista\",\"templates\":[]}");
+    }
+
+    /** Templates Identity cannot use are reported and not sent again; an Identity that is down is asked again. */
+    @Test
+    void should_KeepRunning_when_IdentityDoesNotTakeTheMailTemplates() {
+        mailTemplatesStatus = 503;
+        connections.maintain();
+        approve();
+        assertThatThrownBy(connections::maintain).isInstanceOf(IdentityUnavailableException.class);
+        assertThat(velodeIdentity.isConnected()).isTrue();
+
+        mailTemplatesStatus = 422;
+        connections.maintain();
+        connections.maintain();
+
+        assertThat(paths).containsExactly(
+            "/connection", "/connection", "/connection/mail-templates", "/connection/mail-templates");
     }
 
     @Test
@@ -3519,7 +3577,7 @@ class VelodeIdentityTest {
     /** A replica of the application started with the given invitation, or with none. */
     private ConnectionManager startedWith(String invitation) {
         return new ConnectionManager(properties(invitation), "Lista \"beta\"", store,
-            new IdentityClient(properties().url()), clock, new SecureRandom());
+            new IdentityClient(properties().url()), clock, new SecureRandom(), resources);
     }
 
     private VelodeIdentityProperties properties() {
@@ -3586,6 +3644,10 @@ class VelodeIdentityTest {
                 + ("CONNECTED".equals(status) ? ",\"appSlug\":\"lista\"" : ",\"appSlug\":null") + "}}");
         } else if (!key.equals(approvedKey)) {
             respond(exchange, 401, "{\"status\":401,\"error\":\"INVALID_CONNECTION_KEY\",\"message\":\"Invalid server connection key\"}");
+        } else if ("/connection/mail-templates".equals(path)) {
+            respond(exchange, mailTemplatesStatus, mailTemplatesStatus == 204 ? ""
+                : "{\"status\":" + mailTemplatesStatus + ",\"error\":\"INVALID_MAIL_TEMPLATES\","
+                    + "\"message\":\"Invalid mail templates: registration: the HTML part must show {{code}}\"}");
         } else if (identityBusy) {
             respond(exchange, 503, "{\"status\":503,\"error\":\"VERIFICATION_BUSY\",\"message\":\"Try again\"}");
         } else if (path.startsWith("/login-flow/")) {
